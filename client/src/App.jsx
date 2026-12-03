@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Info, X, XCircle } from 'lucide-react';
+import AuthPage from './components/AuthPage.jsx';
 import Dashboard from './components/Dashboard.jsx';
 import DocumentEditor from './components/DocumentEditor.jsx';
 import DocumentPreview from './components/DocumentPreview.jsx';
@@ -9,6 +10,17 @@ import {
   fetchDocuments,
   uploadDocument,
 } from './utils/api.js';
+
+const SESSION_STORAGE_KEY = 'pagesync_session_v1';
+
+function readStoredSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
 
 function parseHashRoute() {
   const hash = window.location.hash.replace(/^#/, '');
@@ -25,6 +37,7 @@ function parseHashRoute() {
 
 export default function App() {
   const initialRoute = parseHashRoute();
+  const [currentUser, setCurrentUser] = useState(readStoredSession);
   const [view, setView] = useState(initialRoute.view);
   const [activeDocId, setActiveDocId] = useState(initialRoute.documentId);
   const [activeDoc, setActiveDoc] = useState(null);
@@ -140,10 +153,29 @@ export default function App() {
     );
   }, []);
 
+  const handleAuthenticated = useCallback((user) => {
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(user));
+    setCurrentUser(user);
+    notify('success', `Signed in as ${user.name}.`);
+  }, [notify]);
+
+  const handleLogout = useCallback(() => {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.location.hash = '';
+    setView('dashboard');
+    setActiveDocId(null);
+    setActiveDoc(null);
+    setCurrentUser(null);
+  }, []);
+
   const resolvedDoc =
     activeDoc && activeDoc.id === activeDocId
       ? activeDoc
       : documents.find((d) => d.id === activeDocId) || null;
+
+  if (!currentUser) {
+    return <AuthPage onAuthenticated={handleAuthenticated} />;
+  }
 
   return (
     <>
@@ -177,6 +209,8 @@ export default function App() {
         />
       ) : (
         <Dashboard
+          currentUser={currentUser}
+          onLogout={handleLogout}
           documents={documents}
           loading={loading}
           uploading={uploading}

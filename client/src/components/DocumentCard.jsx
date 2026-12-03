@@ -58,73 +58,77 @@ export default function DocumentCard({
         </span>
       </div>
 
-      <div className="doc-meta-grid">
-        <div>
-          <span className="doc-meta-label">Uploaded</span>
-          <span className="doc-meta-value">{formatDate(doc.uploadDate)}</span>
+      <div className="doc-card-details">
+        <div className="doc-card-details-inner">
+          <div className="doc-meta-grid">
+            <div>
+              <span className="doc-meta-label">Uploaded</span>
+              <span className="doc-meta-value">{formatDate(doc.uploadDate)}</span>
+            </div>
+            <div>
+              <span className="doc-meta-label">Last Modified</span>
+              <span className="doc-meta-value">{formatDate(doc.lastModified)}</span>
+            </div>
+            <div>
+              <span className="doc-meta-label">File Size</span>
+              <span className="doc-meta-value">{formatBytes(doc.fileSize)}</span>
+            </div>
+            <div>
+              <span className="doc-meta-label">Comments</span>
+              <span className="doc-meta-value" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <MessageSquare size={13} />
+                {doc.commentCount ?? 0}
+              </span>
+            </div>
+          </div>
+
+          <div className="doc-card-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onOpenEditor(doc)}
+            >
+              <Edit3 size={14} />
+              Open / Edit
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onOpenPreview(doc)}
+            >
+              <Eye size={14} />
+              Preview
+            </button>
+
+            <a
+              className="btn btn-secondary btn-sm"
+              href={getDownloadUrl(doc.id)}
+              download={doc.name}
+            >
+              <Download size={14} />
+              Download
+            </a>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onOpenXml(doc)}
+            >
+              <Code2 size={14} />
+              View XML
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-danger-outline btn-sm"
+              onClick={() => onRequestDelete(doc)}
+            >
+              <Trash2 size={14} />
+              Delete
+            </button>
+          </div>
         </div>
-        <div>
-          <span className="doc-meta-label">Last Modified</span>
-          <span className="doc-meta-value">{formatDate(doc.lastModified)}</span>
-        </div>
-        <div>
-          <span className="doc-meta-label">File Size</span>
-          <span className="doc-meta-value">{formatBytes(doc.fileSize)}</span>
-        </div>
-        <div>
-          <span className="doc-meta-label">Comments</span>
-          <span className="doc-meta-value" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <MessageSquare size={13} />
-            {doc.commentCount ?? 0}
-          </span>
-        </div>
-      </div>
-
-      <div className="doc-card-actions">
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          onClick={() => onOpenEditor(doc)}
-        >
-          <Edit3 size={14} />
-          Open / Edit
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={() => onOpenPreview(doc)}
-        >
-          <Eye size={14} />
-          Preview
-        </button>
-
-        <a
-          className="btn btn-secondary btn-sm"
-          href={getDownloadUrl(doc.id)}
-          download={doc.name}
-        >
-          <Download size={14} />
-          Download
-        </a>
-
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={() => onOpenXml(doc)}
-        >
-          <Code2 size={14} />
-          View XML
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-danger-outline btn-sm"
-          onClick={() => onRequestDelete(doc)}
-        >
-          <Trash2 size={14} />
-          Delete
-        </button>
       </div>
     </article>
   );

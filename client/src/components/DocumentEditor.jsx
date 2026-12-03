@@ -17,6 +17,7 @@ import {
   getDownloadUrl,
   saveDocumentBlob,
 } from '../utils/api.js';
+import AutumnForestBackground from './AutumnForestBackground.jsx';
 
 export default function DocumentEditor({
   documentId,
@@ -309,6 +310,7 @@ export default function DocumentEditor({
 
   return (
     <div className="editor-page">
+      <AutumnForestBackground />
       <header className="topbar">
         <div className="topbar-left">
           <button type="button" className="btn btn-secondary" onClick={onBack}>
@@ -328,7 +330,7 @@ export default function DocumentEditor({
               </span>
             )}
             {hasUnsavedChanges && (
-              <span className="badge badge-neutral" style={{ background: '#fef3c7', color: '#92400e' }}>
+              <span className="badge badge-unsaved">
                 Unsaved edits
               </span>
             )}
@@ -432,7 +434,7 @@ export default function DocumentEditor({
               style={{
                 position: 'absolute',
                 inset: 0,
-                background: 'rgba(234, 237, 242, 0.88)',
+                background: 'rgba(235, 226, 210, 0.9)',
                 zIndex: 10,
               }}
             >

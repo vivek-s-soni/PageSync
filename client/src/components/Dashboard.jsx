@@ -3,13 +3,18 @@ import {
   AlertCircle,
   FileText,
   FolderOpen,
+  LogOut,
   RefreshCw,
   Search,
   Upload,
+  User,
 } from 'lucide-react';
 import DocumentCard from './DocumentCard.jsx';
+import AutumnForestBackground from './AutumnForestBackground.jsx';
 
 export default function Dashboard({
+  currentUser,
+  onLogout,
   documents,
   loading,
   uploading,
@@ -63,14 +68,15 @@ export default function Dashboard({
 
   return (
     <div className="app-shell">
+      <AutumnForestBackground />
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
-            <div className="brand-icon" aria-hidden="true">
-              <FileText size={18} />
-            </div>
-            <div>
-              <span>DocxFlow</span>
+            <span className="logo-mark" aria-hidden="true">
+              P
+            </span>
+            <div className="brand-text-group">
+              <span className="brand-name">PageSync</span>
               <span className="brand-subtitle">DOCX Editing, Review &amp; XML Inspection</span>
             </div>
           </div>
@@ -114,17 +120,69 @@ export default function Dashboard({
             style={{ display: 'none' }}
             aria-label="Upload DOCX file"
           />
+
+          {currentUser && (
+            <div className="user-session-chip">
+              <User size={14} />
+              <span>{currentUser.name}</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={onLogout}
+                title="Sign out"
+                aria-label="Sign out"
+                style={{ padding: '4px 7px' }}
+              >
+                <LogOut size={14} />
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
       <main className="dashboard-main">
-        <div className="dashboard-header-row">
-          <div>
-            <h1 className="dashboard-title">Document Library</h1>
-            <p className="dashboard-desc">
-              Upload Word (.docx) documents, edit content and comments with SuperDoc, preview saved
-              versions, and inspect extracted OOXML files.
-            </p>
+        <section className="editorial-hero" aria-label="Workspace overview">
+          <p className="eyebrow">
+            <span className="dot" aria-hidden="true" />
+            PageSync Studio · Live OOXML Workspace
+          </p>
+          <div className="dashboard-header-row">
+            <div>
+              <h1 className="dashboard-title">
+                Crafted <em>Document</em> Library
+              </h1>
+              <p className="dashboard-desc">
+                Upload Word (.docx) documents, edit content and comments with SuperDoc, preview
+                saved versions, and inspect extracted OOXML files.
+              </p>
+            </div>
+            <div className="hero-stats-pill">
+              <span>
+                <strong>{documents.length}</strong>{' '}
+                {documents.length === 1 ? 'document' : 'documents'}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <div className="marquee" aria-hidden="true">
+          <div className="marquee-track">
+            <span>Word (.docx) Editing</span>
+            <span className="marquee-sep">✦</span>
+            <span>Read-Only Comment Review</span>
+            <span className="marquee-sep">✦</span>
+            <span>Thread Replies &amp; Resolve</span>
+            <span className="marquee-sep">✦</span>
+            <span>OOXML Source Inspection</span>
+            <span className="marquee-sep">✦</span>
+            <span>Word (.docx) Editing</span>
+            <span className="marquee-sep">✦</span>
+            <span>Read-Only Comment Review</span>
+            <span className="marquee-sep">✦</span>
+            <span>Thread Replies &amp; Resolve</span>
+            <span className="marquee-sep">✦</span>
+            <span>OOXML Source Inspection</span>
+            <span className="marquee-sep">✦</span>
           </div>
         </div>
 

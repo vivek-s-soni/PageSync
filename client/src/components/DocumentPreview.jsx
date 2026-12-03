@@ -1,101 +1,71 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { renderAsync } from 'docx-preview';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SuperDoc } from 'superdoc';
 import {
   AlertCircle,
   ArrowLeft,
+  CheckCircle2,
   Code2,
+  CornerDownRight,
   Download,
   Edit3,
   MessageSquare,
+  RotateCcw,
+  Save,
+  Send,
+  User,
 } from 'lucide-react';
 import {
   fetchDocumentBlob,
   fetchDocumentMetadata,
-  fetchXmlFileList,
   getDownloadUrl,
+  saveDocumentBlob,
 } from '../utils/api.js';
+import AutumnForestBackground from './AutumnForestBackground.jsx';
 
-/**
- * Wraps text nodes sitting between docx-preview's comment range markers
- * (<!-- start of comment #id --> ... <!-- end of comment #id -->)
- * in <mark class="preview-comment-highlight"> so commented text stays
- * visibly highlighted and clickable across all browsers.
- */
-function applyCommentHighlightsToPreviewDom(rootEl) {
-  if (!rootEl) return {};
+function formatCommentTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
-  const commentWalker = document.createTreeWalker(rootEl, NodeFilter.SHOW_COMMENT);
-  const starts = new Map();
-  const pairs = [];
+function buildCommentThreads(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
 
-  let current;
-  while ((current = commentWalker.nextNode())) {
-    const val = current.nodeValue || '';
-    const startMatch = /^start of comment #(.+)$/.exec(val);
-    if (startMatch) {
-      starts.set(startMatch[1], current);
-      continue;
-    }
-    const endMatch = /^end of comment #(.+)$/.exec(val);
-    if (endMatch) {
-      const id = endMatch[1];
-      const startNode = starts.get(id);
-      if (startNode) {
-        pairs.push({ id, startNode, endNode: current });
-      }
+  const byId = new Map();
+  const roots = [];
+  const repliesByParent = new Map();
+
+  for (const item of items) {
+    if (!item || item.trackedChange) continue;
+    const id = item.commentId;
+    if (!id) continue;
+    byId.set(id, item);
+  }
+
+  for (const item of items) {
+    if (!item || item.trackedChange) continue;
+    const id = item.commentId;
+    if (!id) continue;
+    const parentId = item.parentCommentId || (item.rootCommentId && item.rootCommentId !== id ? item.rootCommentId : null);
+    if (parentId && byId.has(parentId)) {
+      const list = repliesByParent.get(parentId) || [];
+      list.push(item);
+      repliesByParent.set(parentId, list);
+    } else {
+      roots.push(item);
     }
   }
 
-  const quotedTextById = {};
-
-  for (const { id, startNode, endNode } of pairs) {
-    const range = document.createRange();
-    try {
-      range.setStartAfter(startNode);
-      range.setEndBefore(endNode);
-    } catch {
-      continue;
-    }
-
-    const textNodes = [];
-    const textWalker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
-    let tNode;
-    while ((tNode = textWalker.nextNode())) {
-      if (!tNode.nodeValue || !tNode.nodeValue.trim()) continue;
-      if (tNode.parentElement?.closest('.docx-comment-popover')) continue;
-      if (tNode.parentElement?.closest('.docx-comment-ref')) continue;
-      try {
-        if (range.intersectsNode(tNode)) {
-          textNodes.push(tNode);
-        }
-      } catch {
-        // ignore detached nodes
-      }
-    }
-
-    const snippetParts = [];
-    for (const node of textNodes) {
-      snippetParts.push(node.nodeValue);
-      const existingMark = node.parentElement?.closest('mark.preview-comment-highlight');
-      if (existingMark) {
-        const existingIds = (existingMark.getAttribute('data-comment-ids') || '').split(',');
-        if (!existingIds.includes(id)) {
-          existingMark.setAttribute('data-comment-ids', [...existingIds, id].filter(Boolean).join(','));
-        }
-        continue;
-      }
-
-      const mark = document.createElement('mark');
-      mark.className = 'preview-comment-highlight';
-      mark.setAttribute('data-comment-ids', id);
-      node.parentNode?.insertBefore(mark, node);
-      mark.appendChild(node);
-    }
-
-    quotedTextById[id] = snippetParts.join('').trim();
-  }
-
-  return quotedTextById;
+  return roots.map((root) => ({
+    ...root,
+    replies: repliesByParent.get(root.commentId) || [],
+  }));
 }
 
 export default function DocumentPreview({
@@ -106,105 +76,330 @@ export default function DocumentPreview({
   onOpenXml,
 }) {
   const [docMeta, setDocMeta] = useState(initialDocument || null);
-  const [comments, setComments] = useState([]);
-  const [quotedByCommentId, setQuotedByCommentId] = useState({});
-  const [activeCommentId, setActiveCommentId] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [ready, setReady] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [commentItems, setCommentItems] = useState([]);
+  const [activeCommentId, setActiveCommentId] = useState(null);
+  const [replyDrafts, setReplyDrafts] = useState({});
+  const [busyThreadId, setBusyThreadId] = useState(null);
   const [error, setError] = useState(null);
-  const previewContainerRef = useRef(null);
+  const [saveNotice, setSaveNotice] = useState(null);
+  const [reviewerName, setReviewerName] = useState('Preview Reviewer');
+
+  // Dedicated empty DOM container owned exclusively by SuperDoc
+  const editorHostRef = useRef(null);
+  const superdocRef = useRef(null);
+  const reviewerNameRef = useRef(reviewerName);
+  reviewerNameRef.current = reviewerName;
+
+  const threads = useMemo(() => buildCommentThreads(commentItems), [commentItems]);
+
+  const refreshCommentList = useCallback((instance) => {
+    const target = instance || superdocRef.current;
+    if (!target?.ui?.comments?.list) return;
+    try {
+      const latest = target.ui.comments.list();
+      if (Array.isArray(latest)) {
+        setCommentItems(latest);
+      }
+    } catch {
+      // ignore if editor is tearing down
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    const hostEl = previewContainerRef.current;
+    let stopCommentsObs = null;
 
-    async function loadAndRender() {
+    const editorEl = editorHostRef.current;
+
+    async function mountPreview() {
       setLoading(true);
+      setReady(false);
       setError(null);
+      setHasUnsavedChanges(false);
+      setSaveNotice(null);
+      setCommentItems([]);
       setActiveCommentId(null);
-      if (hostEl) {
-        hostEl.innerHTML = '';
-      }
-      globalThis.CSS?.highlights?.delete?.('docx-comments');
+      setReplyDrafts({});
+
+      if (editorEl) editorEl.innerHTML = '';
 
       try {
-        const [meta, blob, xmlInfo] = await Promise.all([
+        const [meta, blob] = await Promise.all([
           fetchDocumentMetadata(documentId),
           fetchDocumentBlob(documentId),
-          fetchXmlFileList(documentId).catch(() => ({ comments: [] })),
         ]);
 
         if (cancelled) return;
         setDocMeta(meta);
-        setComments(xmlInfo?.comments || []);
 
-        if (!hostEl) return;
-        await renderAsync(blob, hostEl, null, {
-          className: 'docx',
-          inWrapper: true,
-          hideWrapperOnPrint: false,
-          ignoreWidth: false,
-          ignoreHeight: false,
-          ignoreFonts: false,
-          breakPages: true,
-          ignoreLastRenderedPageBreak: true,
-          experimental: false,
-          trimXmlDeclaration: true,
-          useBase64URL: true,
-          renderHeaders: true,
-          renderFooters: true,
-          renderFootnotes: true,
-          renderEndnotes: true,
-          renderComments: true,
-          debug: false,
+        if (!editorEl) return;
+
+        const file = new File([blob], meta.name, {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         });
 
-        if (cancelled) return;
-        const quotedMap = applyCommentHighlightsToPreviewDom(hostEl);
-        setQuotedByCommentId(quotedMap);
+        const name = reviewerNameRef.current.trim() || 'Preview Reviewer';
+        const emailSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '.') || 'reviewer';
+
+        const instance = new SuperDoc({
+          selector: editorEl,
+          title: meta.name,
+          document: file,
+          documentMode: 'viewing',
+          role: 'editor',
+          user: {
+            name,
+            email: `${emailSlug}@example.com`,
+          },
+          comments: {
+            visible: true,
+          },
+          ui: {
+            toolbar: false,
+            comments: {
+              panel: false,
+              highlights: true,
+              layout: 'sidebar',
+            },
+            contextMenu: false,
+            loading: false,
+          },
+          modules: {
+            comments: {
+              allowResolve: true,
+              permissionResolver: ({ permission, defaultDecision }) => {
+                const blocked = [
+                  'COMMENTS_OVERFLOW',
+                  'COMMENTS_OVERFLOW_OWN',
+                  'COMMENTS_OVERFLOW_OTHER',
+                  'COMMENTS_DELETE_OWN',
+                  'COMMENTS_DELETE_OTHER',
+                ];
+                return blocked.includes(permission) ? false : defaultDecision;
+              },
+            },
+          },
+          disablePiniaDevtools: true,
+          onReady: () => {
+            if (cancelled) return;
+            setReady(true);
+            setLoading(false);
+
+            if (instance.ui?.comments?.observe) {
+              stopCommentsObs = instance.ui.comments.observe((snapshot) => {
+                if (cancelled) return;
+                if (Array.isArray(snapshot?.items)) {
+                  setCommentItems(snapshot.items);
+                }
+              });
+            }
+            refreshCommentList(instance);
+          },
+          onCommentsUpdate: () => {
+            if (!cancelled) {
+              setHasUnsavedChanges(true);
+              refreshCommentList(instance);
+            }
+          },
+          onContentError: ({ error: contentErr }) => {
+            if (!cancelled) {
+              setError(
+                contentErr?.message || 'Failed to render this DOCX file in SuperDoc preview.'
+              );
+              setLoading(false);
+            }
+          },
+          onException: (payload) => {
+            if (!cancelled && payload?.error) {
+              console.warn('[SuperDoc Preview Exception]', payload.error);
+            }
+          },
+        });
+
+        if (cancelled) {
+          try {
+            instance.destroy();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        superdocRef.current = instance;
       } catch (err) {
         if (!cancelled) {
-          setError(err.message || 'Failed to render DOCX preview.');
-        }
-      } finally {
-        if (!cancelled) {
+          setError(err.message || 'Failed to load DOCX preview.');
           setLoading(false);
         }
       }
     }
 
-    loadAndRender();
+    mountPreview();
 
     return () => {
       cancelled = true;
-      globalThis.CSS?.highlights?.delete?.('docx-comments');
-      if (hostEl) {
-        hostEl.innerHTML = '';
+      try {
+        stopCommentsObs?.();
+      } catch {
+        // ignore
       }
+
+      const instance = superdocRef.current;
+      superdocRef.current = null;
+      if (instance) {
+        try {
+          instance.destroy();
+        } catch {
+          // ignore
+        }
+      }
+
+      if (editorEl) editorEl.innerHTML = '';
     };
-  }, [documentId]);
+  }, [documentId, refreshCommentList]);
 
-  const handleFocusComment = (commentId) => {
-    setActiveCommentId(commentId);
-    const hostEl = previewContainerRef.current;
-    if (!hostEl) return;
-
-    // Clear previous active marks
-    hostEl.querySelectorAll('mark.preview-comment-highlight.is-active').forEach((el) => {
-      el.classList.remove('is-active');
-    });
-
-    const marks = Array.from(hostEl.querySelectorAll('mark.preview-comment-highlight')).filter((el) =>
-      (el.getAttribute('data-comment-ids') || '').split(',').includes(String(commentId))
-    );
-
-    marks.forEach((el) => el.classList.add('is-active'));
-    if (marks[0]) {
-      marks[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const handleReviewerChange = async (e) => {
+    const nextName = e.target.value;
+    setReviewerName(nextName);
+    const instance = superdocRef.current;
+    if (instance && ready && nextName.trim()) {
+      const slug = nextName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '.') || 'reviewer';
+      try {
+        await instance.setUser({
+          name: nextName.trim(),
+          email: `${slug}@example.com`,
+        });
+      } catch {
+        // ignore
+      }
     }
   };
 
+  const handleSelectThread = async (commentId) => {
+    setActiveCommentId(commentId);
+    const instance = superdocRef.current;
+    if (!instance?.ui?.comments) return;
+    try {
+      instance.ui.comments.setActive(commentId);
+      await instance.ui.comments.scrollTo(commentId);
+    } catch {
+      // ignore if anchor cannot scroll
+    }
+  };
+
+  const handleReplySubmit = async (threadId, e) => {
+    e?.preventDefault();
+    const instance = superdocRef.current;
+    const text = (replyDrafts[threadId] || '').trim();
+    if (!instance?.ui?.comments || !text || busyThreadId) return;
+
+    setBusyThreadId(threadId);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      const name = reviewerName.trim() || 'Preview Reviewer';
+      const emailSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '.') || 'reviewer';
+      await instance.setUser?.({
+        name,
+        email: `${emailSlug}@example.com`,
+      });
+
+      const receipt = await Promise.resolve(
+        instance.ui.comments.reply(threadId, { text })
+      );
+      if (receipt && (receipt.success === false || receipt.ok === false)) {
+        const msg =
+          receipt.failure?.message ||
+          receipt.reason ||
+          'Failed to post comment reply.';
+        throw new Error(msg);
+      }
+
+      setReplyDrafts((prev) => ({ ...prev, [threadId]: '' }));
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+    } catch (err) {
+      setError(err.message || 'Unable to post reply.');
+    } finally {
+      setBusyThreadId(null);
+    }
+  };
+
+  const handleResolveToggle = async (thread) => {
+    const instance = superdocRef.current;
+    const threadId = thread.commentId;
+    if (!instance?.ui?.comments || !threadId || busyThreadId) return;
+
+    const isResolved = thread.status === 'resolved';
+    setBusyThreadId(threadId);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      const receipt = await Promise.resolve(
+        isResolved
+          ? instance.ui.comments.reopen(threadId)
+          : instance.ui.comments.resolve(threadId)
+      );
+      if (receipt && (receipt.success === false || receipt.ok === false)) {
+        const msg =
+          receipt.failure?.message ||
+          receipt.reason ||
+          `Failed to ${isResolved ? 'reopen' : 'resolve'} comment.`;
+        throw new Error(msg);
+      }
+
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+    } catch (err) {
+      setError(err.message || 'Unable to update comment status.');
+    } finally {
+      setBusyThreadId(null);
+    }
+  };
+
+  const handleSave = useCallback(async () => {
+    const instance = superdocRef.current;
+    if (!instance || !ready || saving) return;
+
+    setSaving(true);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      const exportedBlob = await instance.export({
+        triggerDownload: false,
+        commentsType: 'external',
+        exportedName: docMeta?.name || 'edited.docx',
+      });
+
+      if (!exportedBlob || exportedBlob.size === 0) {
+        throw new Error('SuperDoc exported an empty document.');
+      }
+
+      const result = await saveDocumentBlob(
+        documentId,
+        exportedBlob,
+        docMeta?.name || 'edited.docx'
+      );
+
+      if (result.document) {
+        setDocMeta(result.document);
+      }
+      setHasUnsavedChanges(false);
+      setSaveNotice('Review changes saved to server.');
+    } catch (err) {
+      setError(err.message || 'Failed to save review updates.');
+    } finally {
+      setSaving(false);
+    }
+  }, [documentId, docMeta?.name, ready, saving]);
+
   return (
     <div className="preview-page">
+      <AutumnForestBackground />
       <header className="topbar">
         <div className="topbar-left">
           <button type="button" className="btn btn-secondary" onClick={onBack}>
@@ -213,7 +408,7 @@ export default function DocumentPreview({
           </button>
           <div className="doc-title-bar">
             <span className="doc-title-name">{docMeta?.name || 'Document Preview'}</span>
-            <span className="badge badge-neutral">Read-Only Preview</span>
+            <span className="badge badge-preview">Read-Only Preview</span>
             {docMeta?.status && (
               <span
                 className={`badge ${
@@ -223,10 +418,34 @@ export default function DocumentPreview({
                 {docMeta.status}
               </span>
             )}
+            {hasUnsavedChanges && (
+              <span className="badge badge-unsaved">
+                Unsaved review updates
+              </span>
+            )}
           </div>
         </div>
 
         <div className="topbar-actions">
+          <button
+            type="button"
+            className="btn btn-success"
+            onClick={handleSave}
+            disabled={!ready || saving}
+          >
+            {saving ? (
+              <>
+                <span className="spinner spinner-sm" />
+                Saving...
+              </>
+            ) : (
+              <>
+                <Save size={15} />
+                Save Review
+              </>
+            )}
+          </button>
+
           {docMeta && (
             <>
               <button
@@ -258,76 +477,196 @@ export default function DocumentPreview({
         </div>
       </header>
 
-      <div className="preview-workspace">
-        <div className="preview-canvas">
+      <div className="editor-subbar">
+        <div className="editor-subbar-left">
+          <label className="author-input-group">
+            <User size={14} />
+            <span>Reviewer:</span>
+            <input
+              type="text"
+              className="author-input"
+              value={reviewerName}
+              onChange={handleReviewerChange}
+              placeholder="Your name"
+            />
+          </label>
+          <span style={{ color: 'var(--text-muted)' }}>
+            Document body is read-only. Reply to open threads or resolve/reopen comments.
+          </span>
+        </div>
+        {saveNotice && (
+          <span style={{ color: 'var(--success)', fontWeight: 500, fontSize: 12.5 }}>
+            {saveNotice}
+          </span>
+        )}
+      </div>
+
+      {error && (
+        <div className="alert-banner alert-error" style={{ margin: '8px 16px 0' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <AlertCircle size={17} />
+            <span>{error}</span>
+          </div>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="editor-workspace">
+        <div className="editor-document-pane">
           {loading && (
-            <div className="loading-panel">
+            <div
+              className="loading-panel"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                background: 'rgba(235, 226, 210, 0.9)',
+                zIndex: 10,
+              }}
+            >
               <div className="spinner" />
-              <span>Rendering saved DOCX with docx-preview...</span>
+              <span>Loading document in SuperDoc Preview...</span>
             </div>
           )}
-
-          {error && (
-            <div className="alert-banner alert-error" style={{ maxWidth: 720, margin: '24px auto' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <AlertCircle size={18} />
-                <span>{error}</span>
-              </div>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={onBack}>
-                Return to Dashboard
-              </button>
-            </div>
-          )}
-
-          {/* Dedicated empty container managed exclusively by docx-preview */}
-          <div ref={previewContainerRef} className="preview-container" />
+          {/* Dedicated empty host for SuperDoc viewing mode */}
+          <div ref={editorHostRef} className="superdoc-editor-host" />
         </div>
 
-        {comments.length > 0 && (
-          <aside className="preview-comments-pane" aria-label="Preview Comments">
-            <div className="comments-pane-header">
-              <h3>
-                <MessageSquare size={15} />
-                Comments
-                <span className="badge badge-neutral">{comments.length}</span>
-              </h3>
-            </div>
-            <div className="preview-comments-list">
-              {comments.map((comment, idx) => {
-                const isActive = String(activeCommentId) === String(comment.id);
-                const quoted = quotedByCommentId[comment.id];
+        <aside className="editor-comments-pane" aria-label="Preview Comments">
+          <div className="comments-pane-header">
+            <h3>
+              <MessageSquare size={15} />
+              Comments
+              <span className="badge badge-neutral">{threads.length}</span>
+            </h3>
+          </div>
+          <div className="comments-pane-tip">
+            Replies and resolution are enabled. Comment editing, deletion, and creating new threads
+            are disabled.
+          </div>
+
+          <div className="preview-comments-list">
+            {ready && threads.length === 0 ? (
+              <div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>
+                No comments in this document yet.
+              </div>
+            ) : (
+              threads.map((thread) => {
+                const isResolved = thread.status === 'resolved';
+                const isActive = activeCommentId === thread.commentId;
+                const draft = replyDrafts[thread.commentId] || '';
+                const isBusy = busyThreadId === thread.commentId;
+
                 return (
-                  <button
-                    key={`${comment.id}-${idx}`}
-                    type="button"
-                    className={`preview-comment-card ${isActive ? 'active' : ''}`}
-                    onClick={() => handleFocusComment(comment.id)}
+                  <div
+                    key={thread.commentId}
+                    className={`preview-thread-card ${isActive ? 'active' : ''} ${
+                      isResolved ? 'resolved' : ''
+                    }`}
+                    onClick={() => handleSelectThread(thread.commentId)}
+                    data-thread-id={thread.commentId}
                   >
-                    <div className="preview-comment-head">
-                      <strong>{comment.author || 'Reviewer'}</strong>
-                      {comment.date && (
-                        <span>
-                          {new Date(comment.date).toLocaleString(undefined, {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      )}
+                    <div className="preview-thread-header">
+                      <div>
+                        <strong className="preview-thread-author">
+                          {thread.creatorName || 'Reviewer'}
+                        </strong>
+                        {thread.createdTime && (
+                          <span className="preview-thread-time">
+                            {formatCommentTime(thread.createdTime)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="preview-thread-actions" onClick={(e) => e.stopPropagation()}>
+                        {isResolved && (
+                          <span className="badge badge-edited" style={{ fontSize: 11 }}>
+                            Resolved
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleResolveToggle(thread)}
+                          disabled={isBusy}
+                          data-preview-action={isResolved ? 'reopen' : 'resolve'}
+                          title={isResolved ? 'Reopen thread' : 'Resolve thread'}
+                        >
+                          {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
+                          {isResolved ? 'Reopen' : 'Resolve'}
+                        </button>
+                      </div>
                     </div>
-                    {quoted && (
-                      <div className="preview-comment-quote">&ldquo;{quoted}&rdquo;</div>
+
+                    {thread.anchoredText && (
+                      <div className="preview-comment-quote">&ldquo;{thread.anchoredText}&rdquo;</div>
                     )}
+
                     <div className="preview-comment-body">
-                      {comment.text || '(empty comment)'}
+                      {thread.text || '(empty comment)'}
                     </div>
-                  </button>
+
+                    {thread.replies.length > 0 && (
+                      <div className="preview-replies-list">
+                        {thread.replies.map((rep) => (
+                          <div key={rep.commentId} className="preview-reply-item">
+                            <div className="preview-reply-meta">
+                              <CornerDownRight size={12} />
+                              <strong>{rep.creatorName || 'Reviewer'}</strong>
+                              {rep.createdTime && (
+                                <span>{formatCommentTime(rep.createdTime)}</span>
+                              )}
+                            </div>
+                            <div className="preview-reply-text">{rep.text}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {!isResolved && (
+                      <form
+                        className="preview-reply-form"
+                        onSubmit={(e) => handleReplySubmit(thread.commentId, e)}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <textarea
+                          className="preview-reply-input"
+                          rows={2}
+                          placeholder="Write a reply..."
+                          value={draft}
+                          disabled={isBusy}
+                          onChange={(e) =>
+                            setReplyDrafts((prev) => ({
+                              ...prev,
+                              [thread.commentId]: e.target.value,
+                            }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              handleReplySubmit(thread.commentId, e);
+                            }
+                          }}
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            type="submit"
+                            className="btn btn-primary btn-sm"
+                            disabled={!draft.trim() || isBusy}
+                            data-preview-action="reply-submit"
+                          >
+                            <Send size={13} />
+                            {isBusy ? 'Replying...' : 'Reply'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
                 );
-              })}
-            </div>
-          </aside>
-        )}
+              })
+            )}
+          </div>
+        </aside>
       </div>
     </div>
   );
