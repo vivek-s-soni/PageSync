@@ -1,7 +1,21 @@
 /**
- * Dynamically extracts document section headings and maps SuperDoc comments
+ * Dynamically extracts document sections and maps SuperDoc comments
  * to their enclosing section based on ProseMirror / DOM anchor positions.
+ *
+ * Strict priority:
+ * 1. If valid section bookmarks exist, use ONLY bookmark-based sections.
+ * 2. Otherwise, fall back to semantic heading-based sections.
  */
+
+const INTERNAL_BOOKMARK_PREFIXES = ['_'];
+
+function isValidSectionBookmarkName(name) {
+  if (!name || typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (INTERNAL_BOOKMARK_PREFIXES.some((p) => trimmed.startsWith(p))) return false;
+  return true;
+}
 
 function isHeadingNode(node) {
   if (!node || !node.type) return false;
@@ -64,12 +78,105 @@ function collectCommentIdsFromMarks(marks) {
   return ids;
 }
 
+function collectBookmarkNamesFromNode(node) {
+  const names = [];
+  if (!node) return names;
+  const nodeName = node.type?.name || '';
+  const attrs = node.attrs || {};
+
+  if (/bookmark/i.test(nodeName) && !/end/i.test(nodeName)) {
+    const candidate = attrs.name || attrs.bookmarkName || attrs.title;
+    if (isValidSectionBookmarkName(candidate)) {
+      names.push(candidate.trim());
+    }
+  }
+
+  if (Array.isArray(attrs.bookmarks)) {
+    for (const bm of attrs.bookmarks) {
+      const candidate = typeof bm === 'string' ? bm : bm?.name || bm?.bookmarkName;
+      if (isValidSectionBookmarkName(candidate)) {
+        names.push(candidate.trim());
+      }
+    }
+  }
+
+  if (Array.isArray(node.marks)) {
+    for (const mark of node.marks) {
+      if (!/bookmark/i.test(mark?.type?.name || '')) continue;
+      const candidate = mark.attrs?.name || mark.attrs?.bookmarkName;
+      if (isValidSectionBookmarkName(candidate)) {
+        names.push(candidate.trim());
+      }
+    }
+  }
+
+  return names;
+}
+
+function resolveBookmarkDisplayTitle(pmDoc, pos, fallbackName, textblocks) {
+  // 1. Try enclosing textblock at pos
+  if (pmDoc && typeof pmDoc.resolve === 'function') {
+    try {
+      const resolved = pmDoc.resolve(Math.min(pos, pmDoc.content.size));
+      for (let depth = resolved.depth; depth >= 1; depth--) {
+        const ancestor = resolved.node(depth);
+        if (ancestor?.isTextblock) {
+          const txt = (ancestor.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt && txt.length <= 160) return txt;
+          break;
+        }
+      }
+    } catch {
+      // ignore invalid pos
+    }
+  }
+
+  // 2. Fallback to nearest textblock at or immediately after pos
+  for (const tb of textblocks) {
+    if (tb.pos >= pos && tb.pos - pos <= 250 && tb.text && tb.text.length <= 160) {
+      return tb.text;
+    }
+  }
+
+  return fallbackName;
+}
+
+function buildSectionsFromBookmarks(bookmarks, pmDoc, textblocks) {
+  const seen = new Set();
+  const sections = [];
+  const sorted = [...bookmarks].sort((a, b) => a.pos - b.pos);
+
+  for (const bm of sorted) {
+    const norm = bm.name.trim();
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+
+    const title = bm.domTitle || resolveBookmarkDisplayTitle(pmDoc, bm.pos, norm, textblocks);
+    sections.push({
+      key: `bm:${norm}`,
+      bookmarkName: norm,
+      title: title || norm,
+      level: 1,
+      pos: bm.pos,
+      domEl: bm.domEl || null,
+    });
+  }
+
+  return sections;
+}
+
+function buildSectionsFromHeadings(headings) {
+  return headings.map((h) => ({ ...h }));
+}
+
 /**
- * Extracts ordered headings and a Map<commentId, anchorPos> from SuperDoc's
- * ProseMirror document (with DOM fallback if ProseMirror is unavailable).
+ * Extracts ordered sections (bookmarks first, headings fallback) and
+ * Map<commentId, anchorPos> from SuperDoc's ProseMirror document + DOM.
  */
 export function extractDocumentSectionsAndAnchors(instance, editorHostEl = null) {
-  const headings = [];
+  const rawBookmarks = [];
+  const rawHeadings = [];
+  const textblocks = [];
   const blockPositions = new Map();
   const commentPositions = new Map();
 
@@ -91,11 +198,23 @@ export function extractDocumentSectionsAndAnchors(instance, editorHostEl = null)
         blockPositions.set(String(blockId), pos);
       }
 
+      if (node.isTextblock) {
+        const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) {
+          textblocks.push({ pos, text });
+        }
+      }
+
+      const bmNames = collectBookmarkNamesFromNode(node);
+      for (const name of bmNames) {
+        rawBookmarks.push({ name, pos });
+      }
+
       if (isHeadingNode(node)) {
         const title = (node.textContent || '').replace(/\s+/g, ' ').trim();
         if (title) {
-          headings.push({
-            key: `sec:${headings.length}:${pos}`,
+          rawHeadings.push({
+            key: `sec:${rawHeadings.length}:${pos}`,
             title,
             level: getHeadingLevel(node),
             pos,
@@ -126,6 +245,52 @@ export function extractDocumentSectionsAndAnchors(instance, editorHostEl = null)
     });
   }
 
+  // DOM bookmark fallback if ProseMirror didn't expose bookmark nodes directly
+  if (editorHostEl && rawBookmarks.length === 0) {
+    const domBookmarks = editorHostEl.querySelectorAll(
+      '[data-bookmark-name], [data-bookmark], .superdoc-bookmark, a[data-name]'
+    );
+    domBookmarks.forEach((el, idx) => {
+      const name =
+        el.getAttribute('data-bookmark-name') ||
+        el.getAttribute('data-bookmark') ||
+        el.getAttribute('data-name') ||
+        el.getAttribute('name') ||
+        '';
+      if (isValidSectionBookmarkName(name)) {
+        const pmStartAttr = el.getAttribute('data-pm-start');
+        const pmStart = pmStartAttr !== null ? Number(pmStartAttr) : NaN;
+        const blockEl = el.closest('h1, h2, h3, h4, h5, h6, p, [data-block-id]');
+        const domTitle = (blockEl?.textContent || '').replace(/\s+/g, ' ').trim();
+        rawBookmarks.push({
+          name: name.trim(),
+          pos: !Number.isNaN(pmStart) ? pmStart : idx * 1000,
+          domTitle: domTitle && domTitle.length <= 160 ? domTitle : null,
+          domEl: el,
+        });
+      }
+    });
+  }
+
+  // DOM heading fallback if neither bookmarks nor ProseMirror headings were found
+  if (editorHostEl && rawBookmarks.length === 0 && rawHeadings.length === 0) {
+    const domHeadings = editorHostEl.querySelectorAll(
+      'h1, h2, h3, h4, h5, h6, [data-outline-level], [data-style-id*="Heading" i]'
+    );
+    domHeadings.forEach((el, idx) => {
+      const title = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (title) {
+        rawHeadings.push({
+          key: `dom-sec:${idx}`,
+          title,
+          level: Number(el.tagName?.replace(/[^\d]/g, '')) || 1,
+          pos: idx * 1000,
+          domEl: el,
+        });
+      }
+    });
+  }
+
   // Extract rendered SuperDoc comment anchor positions (data-comment-ids & data-pm-start)
   if (editorHostEl) {
     const anchorEls = editorHostEl.querySelectorAll('[data-comment-ids], [data-comment-id]');
@@ -141,33 +306,29 @@ export function extractDocumentSectionsAndAnchors(instance, editorHostEl = null)
     });
   }
 
-  // DOM fallback if ProseMirror headings or comment marks weren't found
-  if (editorHostEl && headings.length === 0) {
-    const domHeadings = editorHostEl.querySelectorAll(
-      'h1, h2, h3, h4, h5, h6, [data-outline-level], [data-style-id*="Heading" i]'
-    );
-    domHeadings.forEach((el, idx) => {
-      const title = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (title) {
-        headings.push({
-          key: `dom-sec:${idx}`,
-          title,
-          level: Number(el.tagName?.replace(/[^\d]/g, '')) || 1,
-          pos: idx * 1000,
-          domEl: el,
-        });
-      }
-    });
-  }
+  // Strict priority: Bookmarks first, headings fallback only when no valid bookmarks exist
+  const sections =
+    rawBookmarks.length > 0
+      ? buildSectionsFromBookmarks(rawBookmarks, pmDoc, textblocks)
+      : buildSectionsFromHeadings(rawHeadings);
 
-  return { headings, blockPositions, commentPositions };
+  return {
+    sections,
+    detectionMode: rawBookmarks.length > 0 ? 'bookmarks' : 'headings',
+    blockPositions,
+    commentPositions,
+  };
 }
 
 /**
  * Resolves the document position of a comment using ProseMirror anchor marks,
  * blockId target mapping, or DOM element order.
  */
-function resolveCommentAnchorPosition(thread, { headings, blockPositions, commentPositions }, editorHostEl) {
+function resolveCommentAnchorPosition(
+  thread,
+  { sections, blockPositions, commentPositions },
+  editorHostEl
+) {
   const candidateIds = [thread.commentId, thread.importedId, thread.rawOoxmlId].filter(Boolean);
 
   for (const cid of candidateIds) {
@@ -183,19 +344,18 @@ function resolveCommentAnchorPosition(thread, { headings, blockPositions, commen
     return blockPositions.get(String(targetBlockId));
   }
 
-  // DOM position fallback if needed
-  if (editorHostEl && headings.length > 0) {
+  if (editorHostEl && sections.length > 0) {
     for (const cid of candidateIds) {
       const markEl = editorHostEl.querySelector(
         `[data-comment-id="${CSS.escape(String(cid))}"], [data-id="${CSS.escape(String(cid))}"]`
       );
       if (markEl) {
         let lastBefore = null;
-        for (const h of headings) {
-          if (h.domEl) {
-            const rel = h.domEl.compareDocumentPosition(markEl);
+        for (const sec of sections) {
+          if (sec.domEl) {
+            const rel = sec.domEl.compareDocumentPosition(markEl);
             if (rel & Node.DOCUMENT_POSITION_FOLLOWING || rel === 0) {
-              lastBefore = h.pos;
+              lastBefore = sec.pos;
             }
           }
         }
@@ -208,22 +368,22 @@ function resolveCommentAnchorPosition(thread, { headings, blockPositions, commen
 }
 
 /**
- * Groups top-level comment threads by their enclosing section heading,
- * preserving document heading order and sorting threads newest-first within each section.
+ * Groups top-level comment threads by their enclosing section (bookmark-based if
+ * valid bookmarks exist, otherwise heading-based), sorting threads newest-first.
  */
 export function groupCommentsBySection(threads, instance, editorHostEl = null) {
-  const { headings, blockPositions, commentPositions } = extractDocumentSectionsAndAnchors(
-    instance,
-    editorHostEl
-  );
+  const { sections, detectionMode, blockPositions, commentPositions } =
+    extractDocumentSectionsAndAnchors(instance, editorHostEl);
 
   const sectionBuckets = new Map();
-  for (const h of headings) {
-    sectionBuckets.set(h.key, {
-      sectionKey: h.key,
-      title: h.title,
-      level: h.level,
-      pos: h.pos,
+  for (const sec of sections) {
+    sectionBuckets.set(sec.key, {
+      sectionKey: sec.key,
+      title: sec.title,
+      bookmarkName: sec.bookmarkName || null,
+      detectionMode,
+      level: sec.level,
+      pos: sec.pos,
       threads: [],
     });
   }
@@ -234,7 +394,7 @@ export function groupCommentsBySection(threads, instance, editorHostEl = null) {
   for (const thread of threads) {
     const anchorPos = resolveCommentAnchorPosition(
       thread,
-      { headings, blockPositions, commentPositions },
+      { sections, blockPositions, commentPositions },
       editorHostEl
     );
 
@@ -243,17 +403,17 @@ export function groupCommentsBySection(threads, instance, editorHostEl = null) {
       continue;
     }
 
-    let matchedHeading = null;
-    for (const h of headings) {
-      if (h.pos <= anchorPos) {
-        matchedHeading = h;
+    let matchedSection = null;
+    for (const sec of sections) {
+      if (sec.pos <= anchorPos) {
+        matchedSection = sec;
       } else {
         break;
       }
     }
 
-    if (matchedHeading) {
-      sectionBuckets.get(matchedHeading.key).threads.push(thread);
+    if (matchedSection) {
+      sectionBuckets.get(matchedSection.key).threads.push(thread);
     } else {
       preambleThreads.push(thread);
     }
@@ -266,10 +426,11 @@ export function groupCommentsBySection(threads, instance, editorHostEl = null) {
   };
 
   const groups = [];
-  if (preambleThreads.length > 0 || headings.length === 0) {
+  if (preambleThreads.length > 0 || sections.length === 0) {
     groups.push({
       sectionKey: '__preamble__',
-      title: headings.length === 0 ? 'Document Comments' : 'Document Preamble',
+      title: sections.length === 0 ? 'Document Comments' : 'Document Preamble',
+      detectionMode,
       level: 1,
       threads: [...preambleThreads].sort(sortNewestFirst),
     });
@@ -286,6 +447,7 @@ export function groupCommentsBySection(threads, instance, editorHostEl = null) {
     groups.push({
       sectionKey: '__unanchored__',
       title: 'Unanchored Comments',
+      detectionMode,
       level: 1,
       threads: [...unanchoredThreads].sort(sortNewestFirst),
     });
