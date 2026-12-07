@@ -6,6 +6,8 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Code2,
   CornerDownRight,
   Download,
@@ -13,6 +15,7 @@ import {
   GitCompare,
   History,
   MessageSquare,
+  MessageSquarePlus,
   RotateCcw,
   Save,
   Send,
@@ -29,6 +32,7 @@ import {
   syncRevisions,
   updateRevisionStatus,
 } from '../utils/api.js';
+import { groupCommentsBySection } from '../utils/sectionComments.js';
 import AutumnForestBackground from './AutumnForestBackground.jsx';
 
 function buildTrackedPayload(instance, commentsList = []) {
@@ -152,11 +156,16 @@ export default function DocumentPreview({
   const [saveNotice, setSaveNotice] = useState(null);
   const [reviewerName, setReviewerName] = useState('Preview Reviewer');
   const [viewingMode, setViewingMode] = useState('markup'); // 'original' | 'markup' | 'final'
-  const [sidebarTab, setSidebarTab] = useState('changes'); // 'changes' | 'comments'
+  const [sidebarTab, setSidebarTab] = useState('comments'); // 'changes' | 'comments'
   const [revisions, setRevisions] = useState([]);
   const [activeChangeId, setActiveChangeId] = useState(null);
   const [busyChangeId, setBusyChangeId] = useState(null);
   const [exportingKind, setExportingKind] = useState(null);
+  const [collapsedSections, setCollapsedSections] = useState({});
+  const [docStructureTick, setDocStructureTick] = useState(0);
+  const [hasPreviewSelection, setHasPreviewSelection] = useState(false);
+  const [newCommentText, setNewCommentText] = useState('');
+  const [creatingComment, setCreatingComment] = useState(false);
 
   // Dedicated empty DOM container owned exclusively by SuperDoc
   const editorHostRef = useRef(null);
@@ -164,8 +173,13 @@ export default function DocumentPreview({
   const reviewerNameRef = useRef(reviewerName);
   reviewerNameRef.current = reviewerName;
   const decisionInFlightRef = useRef(false);
+  const selectionCaptureRef = useRef(null);
 
   const threads = useMemo(() => buildCommentThreads(commentItems), [commentItems]);
+  const sectionGroups = useMemo(
+    () => groupCommentsBySection(threads, superdocRef.current, editorHostRef.current),
+    [threads, docStructureTick]
+  );
   const pendingRevisions = useMemo(
     () => revisions.filter((r) => r.status === 'pending'),
     [revisions]
@@ -192,6 +206,7 @@ export default function DocumentPreview({
     let cancelled = false;
     let stopCommentsObs = null;
     let stopTrackChangesObs = null;
+    let stopSelectionObs = null;
 
     const editorEl = editorHostRef.current;
 
@@ -280,10 +295,28 @@ export default function DocumentPreview({
                 if (cancelled) return;
                 if (Array.isArray(snapshot?.items)) {
                   setCommentItems(snapshot.items);
+                  setDocStructureTick((t) => t + 1);
                 }
               });
             }
             refreshCommentList(instance);
+            setDocStructureTick((t) => t + 1);
+
+            if (instance.ui?.selection?.observe) {
+              stopSelectionObs = instance.ui.selection.observe((snapshot) => {
+                if (cancelled) return;
+                const nonEmpty = Boolean(snapshot && !snapshot.empty);
+                setHasPreviewSelection(nonEmpty);
+                if (nonEmpty && instance.ui?.selection?.capture) {
+                  try {
+                    const captured = instance.ui.selection.capture();
+                    if (captured) selectionCaptureRef.current = captured;
+                  } catch {
+                    // ignore capture failure
+                  }
+                }
+              });
+            }
 
             const syncFromInstance = async () => {
               if (cancelled || decisionInFlightRef.current) return;
@@ -354,6 +387,11 @@ export default function DocumentPreview({
       }
       try {
         stopTrackChangesObs?.();
+      } catch {
+        // ignore
+      }
+      try {
+        stopSelectionObs?.();
       } catch {
         // ignore
       }
@@ -665,6 +703,68 @@ export default function DocumentPreview({
       setError(err.message || 'Failed to export DOCX.');
     } finally {
       setExportingKind(null);
+    }
+  };
+
+  const toggleSection = (sectionKey) => {
+    setCollapsedSections((prev) => ({
+      ...prev,
+      [sectionKey]: !prev[sectionKey],
+    }));
+  };
+
+  const handleCreatePreviewComment = async (e) => {
+    e?.preventDefault?.();
+    const instance = superdocRef.current;
+    const text = newCommentText.trim();
+    if (!instance || !ready || !text || creatingComment) return;
+
+    setCreatingComment(true);
+    setError(null);
+    setSaveNotice(null);
+
+    try {
+      const capture = selectionCaptureRef.current;
+      const prevMode = instance.documentMode || 'viewing';
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('suggesting');
+      }
+
+      let receipt = null;
+      if (capture) {
+        receipt = instance.ui?.comments?.createFromCapture?.(capture, { text });
+      }
+      if (!receipt || receipt.ok === false) {
+        receipt = instance.ui?.comments?.createFromSelection?.({ text });
+      }
+
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('viewing');
+        instance.setViewingOptions({
+          comments: viewingMode !== 'final',
+          trackedChanges: viewingMode,
+        });
+      }
+
+      if (receipt && receipt.ok === false) {
+        throw new Error(
+          receipt.reason === 'NO_SELECTION'
+            ? 'Select text in the document first, then enter your comment.'
+            : `Unable to create comment (${receipt.reason || 'failed'}).`
+        );
+      }
+
+      setNewCommentText('');
+      selectionCaptureRef.current = null;
+      setHasPreviewSelection(false);
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+      setDocStructureTick((t) => t + 1);
+      setSaveNotice('Comment added. Click Save Review to persist to server.');
+    } catch (err) {
+      setError(err.message || 'Failed to add comment in preview.');
+    } finally {
+      setCreatingComment(false);
     }
   };
 
@@ -1026,130 +1126,219 @@ export default function DocumentPreview({
           ) : (
             <>
               <div className="comments-pane-tip">
-                Replies and resolution are enabled. Comment editing, deletion, and creating new
-                threads are disabled.
+                Comments are organized by document section (newest first). Select text in the
+                preview to add a new comment, reply, or resolve/reopen threads.
               </div>
+
+              <form className="preview-new-comment-box" onSubmit={handleCreatePreviewComment}>
+                <div className="preview-new-comment-head">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                    <MessageSquarePlus size={14} />
+                    Add Comment
+                  </span>
+                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    {hasPreviewSelection ? 'Text selected' : 'Select text in document'}
+                  </span>
+                </div>
+                <div className="preview-reply-form" style={{ marginTop: 6 }}>
+                  <input
+                    type="text"
+                    className="preview-reply-input"
+                    placeholder={
+                      hasPreviewSelection
+                        ? 'Comment on selected text...'
+                        : 'Select text in preview first...'
+                    }
+                    value={newCommentText}
+                    onChange={(e) => setNewCommentText(e.target.value)}
+                    disabled={!ready || creatingComment}
+                    data-preview-action="new-comment-input"
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={!ready || !newCommentText.trim() || creatingComment}
+                    data-preview-action="new-comment-submit"
+                  >
+                    <Send size={13} />
+                    {creatingComment ? 'Adding...' : 'Comment'}
+                  </button>
+                </div>
+              </form>
 
               <div className="preview-comments-list">
-            {ready && threads.length === 0 ? (
-              <div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>
-                No comments in this document yet.
-              </div>
-            ) : (
-              threads.map((thread) => {
-                const isResolved = thread.status === 'resolved';
-                const isActive = activeCommentId === thread.commentId;
-                const draft = replyDrafts[thread.commentId] || '';
-                const isBusy = busyThreadId === thread.commentId;
-
-                return (
-                  <div
-                    key={thread.commentId}
-                    className={`preview-thread-card ${isActive ? 'active' : ''} ${
-                      isResolved ? 'resolved' : ''
-                    }`}
-                    onClick={() => handleSelectThread(thread.commentId)}
-                    data-thread-id={thread.commentId}
-                  >
-                    <div className="preview-thread-header">
-                      <div>
-                        <strong className="preview-thread-author">
-                          {thread.creatorName || 'Reviewer'}
-                        </strong>
-                        {thread.createdTime && (
-                          <span className="preview-thread-time">
-                            {formatCommentTime(thread.createdTime)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="preview-thread-actions" onClick={(e) => e.stopPropagation()}>
-                        {isResolved && (
-                          <span className="badge badge-edited" style={{ fontSize: 11 }}>
-                            Resolved
-                          </span>
-                        )}
+                {ready && sectionGroups.length === 0 ? (
+                  <div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>
+                    No sections or comments found in this document yet.
+                  </div>
+                ) : (
+                  sectionGroups.map((group) => {
+                    const isCollapsed = Boolean(collapsedSections[group.sectionKey]);
+                    return (
+                      <section
+                        key={group.sectionKey}
+                        className="section-group"
+                        data-section-title={group.title}
+                      >
                         <button
                           type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => handleResolveToggle(thread)}
-                          disabled={isBusy}
-                          data-preview-action={isResolved ? 'reopen' : 'resolve'}
-                          title={isResolved ? 'Reopen thread' : 'Resolve thread'}
+                          className="section-header-btn"
+                          onClick={() => toggleSection(group.sectionKey)}
+                          aria-expanded={!isCollapsed}
                         >
-                          {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
-                          {isResolved ? 'Reopen' : 'Resolve'}
+                          <span className="section-header-left">
+                            {isCollapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
+                            <span className="section-header-title">{group.title}</span>
+                          </span>
+                          <span className="badge badge-neutral">{group.threads.length}</span>
                         </button>
-                      </div>
-                    </div>
 
-                    {thread.anchoredText && (
-                      <div className="preview-comment-quote">&ldquo;{thread.anchoredText}&rdquo;</div>
-                    )}
+                        {!isCollapsed && (
+                          <div className="section-threads-stack">
+                            {group.threads.length === 0 ? (
+                              <div className="section-empty-note">
+                                No comments in this section yet.
+                              </div>
+                            ) : (
+                              group.threads.map((thread) => {
+                                const isResolved = thread.status === 'resolved';
+                                const isActive = activeCommentId === thread.commentId;
+                                const draft = replyDrafts[thread.commentId] || '';
+                                const isBusy = busyThreadId === thread.commentId;
 
-                    <div className="preview-comment-body">
-                      {thread.text || '(empty comment)'}
-                    </div>
+                                return (
+                                  <div
+                                    key={thread.commentId}
+                                    className={`preview-thread-card ${isActive ? 'active' : ''} ${
+                                      isResolved ? 'resolved' : ''
+                                    }`}
+                                    onClick={() => handleSelectThread(thread.commentId)}
+                                    data-thread-id={thread.commentId}
+                                  >
+                                    <div className="preview-thread-header">
+                                      <div>
+                                        <strong className="preview-thread-author">
+                                          {thread.creatorName || 'Reviewer'}
+                                        </strong>
+                                        {thread.createdTime && (
+                                          <span className="preview-thread-time">
+                                            {formatCommentTime(thread.createdTime)}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div
+                                        className="preview-thread-actions"
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        {thread.replies.length > 0 && (
+                                          <span
+                                            className="badge badge-neutral"
+                                            style={{ fontSize: 10.5 }}
+                                            title={`${thread.replies.length} replies`}
+                                          >
+                                            {thread.replies.length}{' '}
+                                            {thread.replies.length === 1 ? 'reply' : 'replies'}
+                                          </span>
+                                        )}
+                                        {isResolved && (
+                                          <span className="badge badge-edited" style={{ fontSize: 11 }}>
+                                            Resolved
+                                          </span>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          onClick={() => handleResolveToggle(thread)}
+                                          disabled={isBusy}
+                                          data-preview-action={isResolved ? 'reopen' : 'resolve'}
+                                          title={isResolved ? 'Reopen thread' : 'Resolve thread'}
+                                        >
+                                          {isResolved ? (
+                                            <RotateCcw size={13} />
+                                          ) : (
+                                            <CheckCircle2 size={13} />
+                                          )}
+                                          {isResolved ? 'Reopen' : 'Resolve'}
+                                        </button>
+                                      </div>
+                                    </div>
 
-                    {thread.replies.length > 0 && (
-                      <div className="preview-replies-list">
-                        {thread.replies.map((rep) => (
-                          <div key={rep.commentId} className="preview-reply-item">
-                            <div className="preview-reply-meta">
-                              <CornerDownRight size={12} />
-                              <strong>{rep.creatorName || 'Reviewer'}</strong>
-                              {rep.createdTime && (
-                                <span>{formatCommentTime(rep.createdTime)}</span>
-                              )}
-                            </div>
-                            <div className="preview-reply-text">{rep.text}</div>
+                                    {thread.anchoredText && (
+                                      <div className="preview-comment-quote">
+                                        &ldquo;{thread.anchoredText}&rdquo;
+                                      </div>
+                                    )}
+
+                                    <div className="preview-comment-body">
+                                      {thread.text || '(empty comment)'}
+                                    </div>
+
+                                    {thread.replies.length > 0 && (
+                                      <div className="preview-replies-list">
+                                        {thread.replies.map((rep) => (
+                                          <div key={rep.commentId} className="preview-reply-item">
+                                            <div className="preview-reply-meta">
+                                              <CornerDownRight size={12} />
+                                              <strong>{rep.creatorName || 'Reviewer'}</strong>
+                                              {rep.createdTime && (
+                                                <span>{formatCommentTime(rep.createdTime)}</span>
+                                              )}
+                                            </div>
+                                            <div className="preview-reply-text">{rep.text}</div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                    {!isResolved && (
+                                      <form
+                                        className="preview-reply-form"
+                                        onSubmit={(e) => handleReplySubmit(thread.commentId, e)}
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <textarea
+                                          className="preview-reply-input"
+                                          rows={2}
+                                          placeholder="Write a reply..."
+                                          value={draft}
+                                          disabled={isBusy}
+                                          onChange={(e) =>
+                                            setReplyDrafts((prev) => ({
+                                              ...prev,
+                                              [thread.commentId]: e.target.value,
+                                            }))
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter' && !e.shiftKey) {
+                                              e.preventDefault();
+                                              handleReplySubmit(thread.commentId, e);
+                                            }
+                                          }}
+                                        />
+                                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                                          <button
+                                            type="submit"
+                                            className="btn btn-primary btn-sm"
+                                            disabled={!draft.trim() || isBusy}
+                                            data-preview-action="reply-submit"
+                                          >
+                                            <Send size={13} />
+                                            {isBusy ? 'Replying...' : 'Reply'}
+                                          </button>
+                                        </div>
+                                      </form>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
                           </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {!isResolved && (
-                      <form
-                        className="preview-reply-form"
-                        onSubmit={(e) => handleReplySubmit(thread.commentId, e)}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <textarea
-                          className="preview-reply-input"
-                          rows={2}
-                          placeholder="Write a reply..."
-                          value={draft}
-                          disabled={isBusy}
-                          onChange={(e) =>
-                            setReplyDrafts((prev) => ({
-                              ...prev,
-                              [thread.commentId]: e.target.value,
-                            }))
-                          }
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey) {
-                              e.preventDefault();
-                              handleReplySubmit(thread.commentId, e);
-                            }
-                          }}
-                        />
-                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                          <button
-                            type="submit"
-                            className="btn btn-primary btn-sm"
-                            disabled={!draft.trim() || isBusy}
-                            data-preview-action="reply-submit"
-                          >
-                            <Send size={13} />
-                            {isBusy ? 'Replying...' : 'Reply'}
-                          </button>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
+                        )}
+                      </section>
+                    );
+                  })
+                )}
+              </div>
             </>
           )}
         </aside>

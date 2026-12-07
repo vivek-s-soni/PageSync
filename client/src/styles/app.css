@@ -1305,9 +1305,16 @@ a {
 }
 
 /* Preserve SuperDoc inline comment highlights & hide overflow menu in preview */
-.superdoc-editor-host .superdoc-comment-highlight {
-  background: rgba(234, 179, 8, 0.22);
-  border-bottom: 2px solid #ca8a04;
+.superdoc-editor-host {
+  --sd-comments-highlight-external: rgba(250, 204, 21, 0.32);
+  --sd-comments-highlight-internal: rgba(250, 204, 21, 0.32);
+  --sd-comments-highlight: rgba(250, 204, 21, 0.32);
+}
+
+.superdoc-editor-host .superdoc-comment-highlight,
+.superdoc-editor-host .ts-cmt-run {
+  background-color: rgba(250, 204, 21, 0.32) !important;
+  border-bottom: 2px solid #eab308 !important;
 }
 
 .superdoc-editor-host ins,
@@ -1466,6 +1473,79 @@ a {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: #3f2614;
+}
+
+/* Section-wise Comment Organization */
+.preview-new-comment-box {
+  padding: 10px 14px;
+  background: rgba(250, 246, 238, 0.9);
+  border-bottom: 1px solid rgba(63, 38, 20, 0.14);
+}
+
+.preview-new-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #280800;
+}
+
+.section-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.section-header-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(63, 38, 20, 0.16);
+  background: rgba(244, 210, 186, 0.52);
+  color: #280800;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.16s var(--ease);
+}
+
+.section-header-btn:hover {
+  background: rgba(244, 210, 186, 0.78);
+}
+
+.section-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.section-header-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.section-threads-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-left: 6px;
+}
+
+.section-empty-note {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px dashed rgba(63, 38, 20, 0.18);
+  font-size: 12px;
+  color: var(--muted);
+  background: rgba(255, 253, 249, 0.55);
 }
 
 /* ============================================================================
