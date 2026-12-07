@@ -7,6 +7,7 @@ import {
   Code2,
   Download,
   Eye,
+  GitCompare,
   MessageSquarePlus,
   Save,
   User,
@@ -16,8 +17,62 @@ import {
   fetchDocumentMetadata,
   getDownloadUrl,
   saveDocumentBlob,
+  syncRevisions,
 } from '../utils/api.js';
 import AutumnForestBackground from './AutumnForestBackground.jsx';
+
+function buildPendingRevisions(instance, fallbackAuthor) {
+  const tcList = instance?.ui?.trackChanges?.list?.() || [];
+  const commentsList = instance?.ui?.comments?.list?.() || [];
+  const activeCommentId = instance?.ui?.comments?.getSnapshot?.()?.activeId || null;
+
+  const commentsById = new Map();
+  for (const c of commentsList) {
+    const cid = c.commentId || c.id;
+    if (cid) commentsById.set(cid, c);
+  }
+
+  return tcList.map((tc) => {
+    const originalContent = tc.deletedText ?? tc.before?.text ?? '';
+    const updatedContent = tc.insertedText ?? tc.after?.text ?? '';
+    let commentId = tc.linkedComments?.commentIds?.[0] || null;
+
+    if (!commentId) {
+      const linked = commentsList.find(
+        (c) =>
+          c.trackedChangeParentId === tc.id ||
+          c.trackedChangeThreadParentId === tc.id ||
+          (c.anchoredText &&
+            ((originalContent && c.anchoredText.includes(originalContent.trim())) ||
+              (updatedContent && c.anchoredText.includes(updatedContent.trim()))))
+      );
+      if (linked) {
+        commentId = linked.commentId || linked.id;
+      } else if (activeCommentId && commentsById.has(activeCommentId)) {
+        commentId = activeCommentId;
+      }
+    }
+
+    const matchedComment = commentId ? commentsById.get(commentId) : null;
+    const modType =
+      originalContent && updatedContent
+        ? 'replacement'
+        : updatedContent
+          ? 'insertion'
+          : tc.type || 'deletion';
+
+    return {
+      trackedChangeId: tc.id,
+      commentId,
+      commentText: matchedComment?.text || matchedComment?.commentText || '',
+      originalContent,
+      updatedContent,
+      modificationType: modType,
+      author: tc.author || fallbackAuthor || 'Document Reviewer',
+      timestamp: tc.date || new Date().toISOString(),
+    };
+  });
+}
 
 export default function DocumentEditor({
   documentId,
@@ -35,6 +90,8 @@ export default function DocumentEditor({
   const [error, setError] = useState(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [commentCount, setCommentCount] = useState(initialDocument?.commentCount ?? 0);
+  const [trackedCount, setTrackedCount] = useState(initialDocument?.pendingRevisionCount ?? 0);
+  const [editorMode, setEditorMode] = useState('suggesting');
   const [hasSelection, setHasSelection] = useState(false);
   const [reviewerName, setReviewerName] = useState('Document Reviewer');
 
@@ -46,11 +103,13 @@ export default function DocumentEditor({
   const superdocRef = useRef(null);
   const reviewerNameRef = useRef(reviewerName);
   reviewerNameRef.current = reviewerName;
+  const syncTimerRef = useRef(null);
 
   useEffect(() => {
     let cancelled = false;
     let stopCommentsObs = null;
     let stopSelectionObs = null;
+    let stopTrackChangesObs = null;
 
     const toolbarEl = toolbarHostRef.current;
     const editorEl = editorHostRef.current;
@@ -90,7 +149,7 @@ export default function DocumentEditor({
           selector: editorEl,
           title: meta.name,
           document: file,
-          documentMode: 'editing',
+          documentMode: 'suggesting',
           role: 'editor',
           user: {
             name,
@@ -136,6 +195,20 @@ export default function DocumentEditor({
               stopSelectionObs = instance.ui.selection.observe((snapshot) => {
                 if (cancelled) return;
                 setHasSelection(Boolean(snapshot && !snapshot.empty));
+              });
+            }
+
+            if (instance.ui?.trackChanges?.observe) {
+              stopTrackChangesObs = instance.ui.trackChanges.observe(() => {
+                if (cancelled) return;
+                const pending = buildPendingRevisions(instance, reviewerNameRef.current);
+                setTrackedCount(pending.length);
+                clearTimeout(syncTimerRef.current);
+                syncTimerRef.current = setTimeout(() => {
+                  if (!cancelled) {
+                    syncRevisions(documentId, pending).catch(() => {});
+                  }
+                }, 450);
               });
             }
           },
@@ -187,6 +260,7 @@ export default function DocumentEditor({
 
     return () => {
       cancelled = true;
+      clearTimeout(syncTimerRef.current);
       try {
         stopCommentsObs?.();
       } catch {
@@ -194,6 +268,11 @@ export default function DocumentEditor({
       }
       try {
         stopSelectionObs?.();
+      } catch {
+        // ignore
+      }
+      try {
+        stopTrackChangesObs?.();
       } catch {
         // ignore
       }
@@ -254,6 +333,10 @@ export default function DocumentEditor({
         throw new Error('SuperDoc exported an empty document.');
       }
 
+      const pending = buildPendingRevisions(instance, reviewerNameRef.current);
+      setTrackedCount(pending.length);
+      await syncRevisions(documentId, pending).catch(() => {});
+
       const result = await saveDocumentBlob(
         documentId,
         exportedBlob,
@@ -286,6 +369,18 @@ export default function DocumentEditor({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSave]);
+
+  const handleToggleEditorMode = (nextMode) => {
+    const instance = superdocRef.current;
+    setEditorMode(nextMode);
+    if (instance && editorReady) {
+      try {
+        instance.setDocumentMode(nextMode);
+      } catch {
+        // ignore if mode switch fails before ready
+      }
+    }
+  };
 
   const handleAddComment = async () => {
     const instance = superdocRef.current;
@@ -362,6 +457,15 @@ export default function DocumentEditor({
             className="btn btn-secondary"
             onClick={() => onOpenPreview({ id: documentId, ...(docMeta || {}) })}
           >
+            <GitCompare size={15} />
+            Review Changes{trackedCount > 0 ? ` (${trackedCount})` : ''}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => onOpenPreview({ id: documentId, ...(docMeta || {}) })}
+          >
             <Eye size={15} />
             Preview
           </button>
@@ -399,9 +503,27 @@ export default function DocumentEditor({
               placeholder="Your name"
             />
           </label>
+          <div className="mode-pill-group" role="group" aria-label="Editing mode">
+            <button
+              type="button"
+              className={`mode-pill-btn ${editorMode === 'suggesting' ? 'active' : ''}`}
+              onClick={() => handleToggleEditorMode('suggesting')}
+              disabled={!editorReady}
+            >
+              Track Changes
+            </button>
+            <button
+              type="button"
+              className={`mode-pill-btn ${editorMode === 'editing' ? 'active' : ''}`}
+              onClick={() => handleToggleEditorMode('editing')}
+              disabled={!editorReady}
+            >
+              Direct Edit
+            </button>
+          </div>
           <span style={{ color: 'var(--text-muted)' }}>
-            Tip: Highlight text in the document and click <strong>Add Comment</strong> (or
-            right-click &rarr; Comment). Press <code>Ctrl+S</code> to save.
+            Tip: Highlight text and click <strong>Add Comment</strong>. Edits in Track Changes mode
+            are recorded automatically. Press <code>Ctrl+S</code> to save.
           </span>
         </div>
         {docMeta?.lastModified && (

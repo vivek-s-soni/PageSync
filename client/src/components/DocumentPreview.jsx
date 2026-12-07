@@ -3,24 +3,88 @@ import { SuperDoc } from 'superdoc';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
+  CheckCheck,
   CheckCircle2,
   Code2,
   CornerDownRight,
   Download,
   Edit3,
+  GitCompare,
+  History,
   MessageSquare,
   RotateCcw,
   Save,
   Send,
   User,
+  X,
+  XCircle,
 } from 'lucide-react';
 import {
+  bulkUpdateRevisions,
   fetchDocumentBlob,
   fetchDocumentMetadata,
-  getDownloadUrl,
+  fetchRevisions,
   saveDocumentBlob,
+  syncRevisions,
+  updateRevisionStatus,
 } from '../utils/api.js';
 import AutumnForestBackground from './AutumnForestBackground.jsx';
+
+function buildTrackedPayload(instance, commentsList = []) {
+  const tcList = instance?.ui?.trackChanges?.list?.() || [];
+  const commentsById = new Map();
+  for (const c of commentsList) {
+    const cid = c.commentId || c.id;
+    if (cid) commentsById.set(cid, c);
+  }
+
+  return tcList.map((tc) => {
+    const originalContent = tc.deletedText ?? tc.before?.text ?? '';
+    const updatedContent = tc.insertedText ?? tc.after?.text ?? '';
+    let commentId = tc.linkedComments?.commentIds?.[0] || null;
+    if (!commentId) {
+      const linked = commentsList.find(
+        (c) =>
+          c.trackedChangeParentId === tc.id ||
+          c.trackedChangeThreadParentId === tc.id ||
+          (c.anchoredText &&
+            ((originalContent && c.anchoredText.includes(originalContent.trim())) ||
+              (updatedContent && c.anchoredText.includes(updatedContent.trim()))))
+      );
+      if (linked) commentId = linked.commentId || linked.id;
+    }
+    const matchedComment = commentId ? commentsById.get(commentId) : null;
+    const modType =
+      originalContent && updatedContent
+        ? 'replacement'
+        : updatedContent
+          ? 'insertion'
+          : tc.type || 'deletion';
+
+    return {
+      trackedChangeId: tc.id,
+      commentId,
+      commentText: matchedComment?.text || matchedComment?.commentText || '',
+      originalContent,
+      updatedContent,
+      modificationType: modType,
+      author: tc.author || 'Document Reviewer',
+      timestamp: tc.date || new Date().toISOString(),
+    };
+  });
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function formatCommentTime(ms) {
   if (!ms) return '';
@@ -87,14 +151,29 @@ export default function DocumentPreview({
   const [error, setError] = useState(null);
   const [saveNotice, setSaveNotice] = useState(null);
   const [reviewerName, setReviewerName] = useState('Preview Reviewer');
+  const [viewingMode, setViewingMode] = useState('markup'); // 'original' | 'markup' | 'final'
+  const [sidebarTab, setSidebarTab] = useState('changes'); // 'changes' | 'comments'
+  const [revisions, setRevisions] = useState([]);
+  const [activeChangeId, setActiveChangeId] = useState(null);
+  const [busyChangeId, setBusyChangeId] = useState(null);
+  const [exportingKind, setExportingKind] = useState(null);
 
   // Dedicated empty DOM container owned exclusively by SuperDoc
   const editorHostRef = useRef(null);
   const superdocRef = useRef(null);
   const reviewerNameRef = useRef(reviewerName);
   reviewerNameRef.current = reviewerName;
+  const decisionInFlightRef = useRef(false);
 
   const threads = useMemo(() => buildCommentThreads(commentItems), [commentItems]);
+  const pendingRevisions = useMemo(
+    () => revisions.filter((r) => r.status === 'pending'),
+    [revisions]
+  );
+  const historicalRevisions = useMemo(
+    () => revisions.filter((r) => r.status !== 'pending'),
+    [revisions]
+  );
 
   const refreshCommentList = useCallback((instance) => {
     const target = instance || superdocRef.current;
@@ -112,6 +191,7 @@ export default function DocumentPreview({
   useEffect(() => {
     let cancelled = false;
     let stopCommentsObs = null;
+    let stopTrackChangesObs = null;
 
     const editorEl = editorHostRef.current;
 
@@ -128,13 +208,15 @@ export default function DocumentPreview({
       if (editorEl) editorEl.innerHTML = '';
 
       try {
-        const [meta, blob] = await Promise.all([
+        const [meta, blob, serverRevisions] = await Promise.all([
           fetchDocumentMetadata(documentId),
           fetchDocumentBlob(documentId),
+          fetchRevisions(documentId).catch(() => []),
         ]);
 
         if (cancelled) return;
         setDocMeta(meta);
+        setRevisions(serverRevisions);
 
         if (!editorEl) return;
 
@@ -157,6 +239,10 @@ export default function DocumentPreview({
           },
           comments: {
             visible: true,
+          },
+          viewing: {
+            comments: true,
+            trackedChanges: 'markup',
           },
           ui: {
             toolbar: false,
@@ -198,6 +284,25 @@ export default function DocumentPreview({
               });
             }
             refreshCommentList(instance);
+
+            const syncFromInstance = async () => {
+              if (cancelled || decisionInFlightRef.current) return;
+              const liveComments = instance.ui?.comments?.list?.() || [];
+              const pendingPayload = buildTrackedPayload(instance, liveComments);
+              try {
+                const merged = await syncRevisions(documentId, pendingPayload);
+                if (!cancelled && !decisionInFlightRef.current) setRevisions(merged);
+              } catch {
+                // ignore network hiccup on passive sync
+              }
+            };
+
+            if (instance.ui?.trackChanges?.observe) {
+              stopTrackChangesObs = instance.ui.trackChanges.observe(() => {
+                if (!cancelled) syncFromInstance();
+              });
+            }
+            syncFromInstance();
           },
           onCommentsUpdate: () => {
             if (!cancelled) {
@@ -244,6 +349,11 @@ export default function DocumentPreview({
       cancelled = true;
       try {
         stopCommentsObs?.();
+      } catch {
+        // ignore
+      }
+      try {
+        stopTrackChangesObs?.();
       } catch {
         // ignore
       }
@@ -397,6 +507,167 @@ export default function DocumentPreview({
     }
   }, [documentId, docMeta?.name, ready, saving]);
 
+  const handleViewingModeChange = (nextMode) => {
+    setViewingMode(nextMode);
+    const instance = superdocRef.current;
+    if (!instance || !ready) return;
+    try {
+      instance.setViewingOptions({
+        comments: nextMode !== 'final',
+        trackedChanges: nextMode,
+      });
+    } catch {
+      // ignore if instance is not ready
+    }
+  };
+
+  const persistAfterDecision = async (instance) => {
+    const exportedBlob = await instance.export({
+      triggerDownload: false,
+      commentsType: 'external',
+      isFinalDoc: false,
+      exportedName: docMeta?.name || 'edited.docx',
+    });
+    if (exportedBlob && exportedBlob.size > 0) {
+      const result = await saveDocumentBlob(
+        documentId,
+        exportedBlob,
+        docMeta?.name || 'edited.docx'
+      );
+      if (result.document) {
+        setDocMeta(result.document);
+      }
+    }
+  };
+
+  const handleSelectChange = async (rev) => {
+    const tcId = rev.trackedChangeId;
+    setActiveChangeId(rev.revisionId);
+    const instance = superdocRef.current;
+    if (!instance || !ready || !tcId || rev.status !== 'pending') return;
+    try {
+      instance.ui?.trackChanges?.setActive?.(tcId);
+      await instance.ui?.trackChanges?.scrollTo?.(tcId);
+    } catch {
+      // ignore scroll errors for resolved changes
+    }
+  };
+
+  const handleDecisionChange = async (rev, decision) => {
+    const instance = superdocRef.current;
+    if (!instance || !ready || busyChangeId) return;
+    setBusyChangeId(rev.revisionId);
+    decisionInFlightRef.current = true;
+    setError(null);
+    setSaveNotice(null);
+
+    try {
+      const updatedRevs = await updateRevisionStatus(
+        documentId,
+        rev.revisionId,
+        decision,
+        reviewerName
+      );
+      setRevisions(updatedRevs);
+
+      const prevMode = instance.documentMode || 'viewing';
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('suggesting');
+      }
+      if (decision === 'accepted') {
+        await instance.ui?.trackChanges?.acceptAsync?.(rev.trackedChangeId);
+      } else {
+        await instance.ui?.trackChanges?.rejectAsync?.(rev.trackedChangeId);
+      }
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('viewing');
+        instance.setViewingOptions({
+          comments: viewingMode !== 'final',
+          trackedChanges: viewingMode,
+        });
+      }
+
+      await persistAfterDecision(instance);
+      setSaveNotice(`Change ${decision} and saved to server.`);
+    } catch (err) {
+      setError(err.message || `Failed to ${decision === 'accepted' ? 'accept' : 'reject'} change.`);
+    } finally {
+      decisionInFlightRef.current = false;
+      setBusyChangeId(null);
+    }
+  };
+
+  const handleBulkDecision = async (decision) => {
+    const instance = superdocRef.current;
+    if (!instance || !ready || busyChangeId || pendingRevisions.length === 0) return;
+    setBusyChangeId('bulk');
+    decisionInFlightRef.current = true;
+    setError(null);
+    setSaveNotice(null);
+
+    try {
+      const updatedRevs = await bulkUpdateRevisions(documentId, decision, reviewerName);
+      setRevisions(updatedRevs);
+
+      const prevMode = instance.documentMode || 'viewing';
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('suggesting');
+      }
+      if (decision === 'accepted') {
+        await instance.ui?.trackChanges?.acceptAllAsync?.();
+      } else {
+        await instance.ui?.trackChanges?.rejectAllAsync?.();
+      }
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('viewing');
+        instance.setViewingOptions({
+          comments: viewingMode !== 'final',
+          trackedChanges: viewingMode,
+        });
+      }
+
+      await persistAfterDecision(instance);
+      setSaveNotice(`All pending changes ${decision} and saved.`);
+    } catch (err) {
+      setError(err.message || `Failed to ${decision === 'accepted' ? 'accept' : 'reject'} all changes.`);
+    } finally {
+      decisionInFlightRef.current = false;
+      setBusyChangeId(null);
+    }
+  };
+
+  const handleExportDocx = async (kind) => {
+    const instance = superdocRef.current;
+    if (!instance || !ready || exportingKind) return;
+    setExportingKind(kind);
+    setError(null);
+
+    try {
+      const baseName = (docMeta?.name || 'document.docx').replace(/\.docx$/i, '');
+      const isFinal = kind === 'final';
+      const exportedBlob = await instance.export({
+        triggerDownload: false,
+        isFinalDoc: isFinal,
+        commentsType: isFinal ? 'clean' : 'external',
+        exportedName: `${baseName}-${isFinal ? 'final' : 'tracked-changes'}.docx`,
+      });
+      if (!exportedBlob || exportedBlob.size === 0) {
+        throw new Error('Exported DOCX is empty.');
+      }
+      triggerBlobDownload(
+        exportedBlob,
+        `${baseName}-${isFinal ? 'final' : 'tracked-changes'}.docx`
+      );
+      setSaveNotice(
+        isFinal ? 'Downloaded clean Final DOCX.' : 'Downloaded DOCX with Track Changes.'
+      );
+    } catch (err) {
+      setError(err.message || 'Failed to export DOCX.');
+    } finally {
+      setExportingKind(null);
+    }
+  };
+
   return (
     <div className="preview-page">
       <AutumnForestBackground />
@@ -464,14 +735,24 @@ export default function DocumentPreview({
                 <Code2 size={15} />
                 View XML
               </button>
-              <a
-                className="btn btn-primary"
-                href={getDownloadUrl(docMeta.id)}
-                download={docMeta.name}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => handleExportDocx('tracked')}
+                disabled={!ready || Boolean(exportingKind)}
               >
                 <Download size={15} />
-                Download DOCX
-              </a>
+                {exportingKind === 'tracked' ? 'Exporting...' : 'Download With Track Changes'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => handleExportDocx('final')}
+                disabled={!ready || Boolean(exportingKind)}
+              >
+                <Download size={15} />
+                {exportingKind === 'final' ? 'Exporting...' : 'Download Final DOCX'}
+              </button>
             </>
           )}
         </div>
@@ -490,8 +771,34 @@ export default function DocumentPreview({
               placeholder="Your name"
             />
           </label>
+          <div className="mode-pill-group" role="group" aria-label="Preview viewing mode">
+            <button
+              type="button"
+              className={`mode-pill-btn ${viewingMode === 'original' ? 'active' : ''}`}
+              onClick={() => handleViewingModeChange('original')}
+              disabled={!ready}
+            >
+              Original Version
+            </button>
+            <button
+              type="button"
+              className={`mode-pill-btn ${viewingMode === 'markup' ? 'active' : ''}`}
+              onClick={() => handleViewingModeChange('markup')}
+              disabled={!ready}
+            >
+              Changes Preview
+            </button>
+            <button
+              type="button"
+              className={`mode-pill-btn ${viewingMode === 'final' ? 'active' : ''}`}
+              onClick={() => handleViewingModeChange('final')}
+              disabled={!ready}
+            >
+              Final Version
+            </button>
+          </div>
           <span style={{ color: 'var(--text-muted)' }}>
-            Document body is read-only. Reply to open threads or resolve/reopen comments.
+            Read-only review. Switching preview modes does not modify the document.
           </span>
         </div>
         {saveNotice && (
@@ -533,20 +840,197 @@ export default function DocumentPreview({
           <div ref={editorHostRef} className="superdoc-editor-host" />
         </div>
 
-        <aside className="editor-comments-pane" aria-label="Preview Comments">
+        <aside className="editor-comments-pane" aria-label="Review & Comments">
           <div className="comments-pane-header">
-            <h3>
-              <MessageSquare size={15} />
-              Comments
-              <span className="badge badge-neutral">{threads.length}</span>
-            </h3>
-          </div>
-          <div className="comments-pane-tip">
-            Replies and resolution are enabled. Comment editing, deletion, and creating new threads
-            are disabled.
+            <div className="sidebar-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === 'changes'}
+                className={`sidebar-tab-btn ${sidebarTab === 'changes' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('changes')}
+              >
+                <GitCompare size={14} />
+                Changes
+                <span className="badge badge-neutral">{pendingRevisions.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === 'comments'}
+                className={`sidebar-tab-btn ${sidebarTab === 'comments' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('comments')}
+              >
+                <MessageSquare size={14} />
+                Comments
+                <span className="badge badge-neutral">{threads.length}</span>
+              </button>
+            </div>
           </div>
 
-          <div className="preview-comments-list">
+          {sidebarTab === 'changes' ? (
+            <>
+              <div className="comments-pane-tip review-bulk-bar">
+                <span>
+                  {pendingRevisions.length} pending &middot; {historicalRevisions.length} history
+                </span>
+                {pendingRevisions.length > 0 && (
+                  <div className="review-bulk-actions">
+                    <button
+                      type="button"
+                      className="btn btn-success btn-sm"
+                      onClick={() => handleBulkDecision('accepted')}
+                      disabled={!ready || Boolean(busyChangeId)}
+                    >
+                      <CheckCheck size={13} />
+                      Accept All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger-outline btn-sm"
+                      onClick={() => handleBulkDecision('rejected')}
+                      disabled={!ready || Boolean(busyChangeId)}
+                    >
+                      <XCircle size={13} />
+                      Reject All
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="preview-comments-list">
+                {pendingRevisions.length === 0 && historicalRevisions.length === 0 ? (
+                  <div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>
+                    No tracked changes recorded yet. Edit text in Track Changes mode in the Editor
+                    to track revisions.
+                  </div>
+                ) : (
+                  <>
+                    {pendingRevisions.map((rev, idx) => {
+                      const isActive = activeChangeId === rev.revisionId;
+                      const isBusy = busyChangeId === rev.revisionId || busyChangeId === 'bulk';
+                      return (
+                        <div
+                          key={rev.revisionId}
+                          className={`preview-thread-card revision-card ${isActive ? 'active' : ''}`}
+                          onClick={() => handleSelectChange(rev)}
+                        >
+                          <div className="preview-thread-header">
+                            <div>
+                              <strong className="preview-thread-author">
+                                Change #{idx + 1} &middot; {rev.modificationType}
+                              </strong>
+                              <span className="preview-thread-time">
+                                {rev.author} &middot; {formatCommentTime(rev.timestamp)}
+                              </span>
+                            </div>
+                            <span className="badge badge-unsaved">Pending</span>
+                          </div>
+
+                          <div className="revision-diff-box">
+                            {rev.originalContent && (
+                              <div className="revision-del-text">
+                                &minus; {rev.originalContent}
+                              </div>
+                            )}
+                            {rev.updatedContent && (
+                              <div className="revision-ins-text">
+                                + {rev.updatedContent}
+                              </div>
+                            )}
+                          </div>
+
+                          {rev.commentText && (
+                            <div className="preview-comment-quote">
+                              Comment: &ldquo;{rev.commentText}&rdquo;
+                            </div>
+                          )}
+
+                          <div
+                            className="revision-card-actions"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="btn btn-success btn-sm"
+                              onClick={() => handleDecisionChange(rev, 'accepted')}
+                              disabled={isBusy}
+                            >
+                              <Check size={13} />
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger-outline btn-sm"
+                              onClick={() => handleDecisionChange(rev, 'rejected')}
+                              disabled={isBusy}
+                            >
+                              <X size={13} />
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {historicalRevisions.length > 0 && (
+                      <div className="revision-history-section">
+                        <div className="revision-history-heading">
+                          <History size={13} />
+                          <span>Revision History ({historicalRevisions.length})</span>
+                        </div>
+                        {historicalRevisions.map((rev, idx) => (
+                          <div key={rev.revisionId} className="preview-thread-card resolved">
+                            <div className="preview-thread-header">
+                              <div>
+                                <strong className="preview-thread-author">
+                                  #{idx + 1} &middot; {rev.modificationType}
+                                </strong>
+                                <span className="preview-thread-time">
+                                  {rev.author} &middot; {formatCommentTime(rev.timestamp)}
+                                </span>
+                              </div>
+                              <span
+                                className={`badge ${
+                                  rev.status === 'accepted' ? 'badge-edited' : 'badge-preview'
+                                }`}
+                              >
+                                {rev.status === 'accepted' ? 'Accepted' : 'Rejected'}
+                              </span>
+                            </div>
+                            <div className="revision-diff-box">
+                              {rev.originalContent && (
+                                <div className="revision-del-text">
+                                  &minus; {rev.originalContent}
+                                </div>
+                              )}
+                              {rev.updatedContent && (
+                                <div className="revision-ins-text">
+                                  + {rev.updatedContent}
+                                </div>
+                              )}
+                            </div>
+                            {rev.commentText && (
+                              <div className="preview-comment-quote">
+                                Comment: &ldquo;{rev.commentText}&rdquo;
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="comments-pane-tip">
+                Replies and resolution are enabled. Comment editing, deletion, and creating new
+                threads are disabled.
+              </div>
+
+              <div className="preview-comments-list">
             {ready && threads.length === 0 ? (
               <div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>
                 No comments in this document yet.
@@ -666,6 +1150,8 @@ export default function DocumentPreview({
               })
             )}
           </div>
+            </>
+          )}
         </aside>
       </div>
     </div>

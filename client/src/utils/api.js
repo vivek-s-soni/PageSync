@@ -67,12 +67,16 @@ export async function uploadDocument(file) {
   return data.document;
 }
 
-export async function fetchDocumentBlob(id) {
+export async function fetchDocumentBlob(id, variant = 'edited') {
   let response;
+  const variantQuery = variant === 'original' ? '&variant=original' : '';
   try {
-    response = await fetch(`/api/documents/${encodeURIComponent(id)}/file?t=${Date.now()}`, {
-      cache: 'no-store',
-    });
+    response = await fetch(
+      `/api/documents/${encodeURIComponent(id)}/file?t=${Date.now()}${variantQuery}`,
+      {
+        cache: 'no-store',
+      }
+    );
   } catch {
     throw new Error('Network error while loading document file from server.');
   }
@@ -126,4 +130,39 @@ export function getXmlDownloadUrl(id, filepath) {
     .map((seg) => encodeURIComponent(seg))
     .join('/');
   return `/api/documents/${encodeURIComponent(id)}/xml-download/${encoded}`;
+}
+
+export async function fetchRevisions(id) {
+  const data = await request(`/api/documents/${encodeURIComponent(id)}/revisions`);
+  return data.revisions || [];
+}
+
+export async function syncRevisions(id, revisions) {
+  const data = await request(`/api/documents/${encodeURIComponent(id)}/revisions/sync`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ revisions }),
+  });
+  return data.revisions || [];
+}
+
+export async function updateRevisionStatus(id, revisionId, status, resolvedBy) {
+  const data = await request(
+    `/api/documents/${encodeURIComponent(id)}/revisions/${encodeURIComponent(revisionId)}/status`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status, resolvedBy }),
+    }
+  );
+  return data.revisions || [];
+}
+
+export async function bulkUpdateRevisions(id, status, resolvedBy) {
+  const data = await request(`/api/documents/${encodeURIComponent(id)}/revisions/bulk-status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status, resolvedBy }),
+  });
+  return data.revisions || [];
 }

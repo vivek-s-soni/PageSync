@@ -54,7 +54,8 @@ export async function getDocument(req, res, next) {
 
 export async function getDocumentFile(req, res, next) {
   try {
-    const { filePath, metadata } = await documentService.getDocumentFileInfo(req.params.id);
+    const variant = req.query.variant === 'original' ? 'original' : 'edited';
+    const { filePath, metadata } = await documentService.getDocumentFileInfo(req.params.id, variant);
     res.set({
       'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       'Content-Disposition': `inline; filename="${encodeURIComponent(metadata.name)}"`,
@@ -146,6 +147,53 @@ export async function deleteDocument(req, res, next) {
       message: 'Document deleted successfully.',
       document: removed,
     });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function getRevisions(req, res, next) {
+  try {
+    res.set('Cache-Control', 'no-store');
+    const revisions = await documentService.getDocumentRevisions(req.params.id);
+    return res.json({ revisions });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function syncRevisions(req, res, next) {
+  try {
+    const incoming = Array.isArray(req.body?.revisions) ? req.body.revisions : [];
+    const revisions = await documentService.syncDocumentRevisions(req.params.id, incoming);
+    return res.json({ revisions });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function updateRevisionStatus(req, res, next) {
+  try {
+    const { status, resolvedBy } = req.body || {};
+    const revisions = await documentService.updateRevisionStatus(
+      req.params.id,
+      req.params.revisionId,
+      { status, resolvedBy }
+    );
+    return res.json({ revisions });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+export async function bulkUpdateRevisions(req, res, next) {
+  try {
+    const { status, resolvedBy } = req.body || {};
+    const revisions = await documentService.bulkUpdateRevisionStatus(req.params.id, {
+      status,
+      resolvedBy,
+    });
+    return res.json({ revisions });
   } catch (err) {
     return next(err);
   }

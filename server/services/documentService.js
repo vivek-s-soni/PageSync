@@ -165,11 +165,20 @@ export async function getDocumentMetadata(id) {
 /**
  * Returns the path and filename for the latest saved DOCX file.
  */
-export async function getDocumentFileInfo(id) {
+export async function getDocumentFileInfo(id, variant = 'edited') {
   const metadata = await getDocumentMetadata(id);
   const docDir = resolveDocumentDir(id);
   const editedPath = path.join(docDir, 'edited.docx');
   const originalPath = path.join(docDir, 'original.docx');
+
+  if (variant === 'original') {
+    try {
+      await fs.access(originalPath);
+      return { filePath: originalPath, metadata };
+    } catch {
+      // Fall back to edited if original is absent
+    }
+  }
 
   try {
     await fs.access(editedPath);
@@ -345,4 +354,155 @@ export async function deleteDocument(id) {
   const docDir = resolveDocumentDir(id);
   await fs.rm(docDir, { recursive: true, force: true });
   return metadata;
+}
+
+async function readRevisionsFile(docDir) {
+  const revPath = path.join(docDir, 'revisions.json');
+  try {
+    const raw = await fs.readFile(revPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+async function writeRevisionsAndCounts(docDir, existingMeta, revisions) {
+  const revPath = path.join(docDir, 'revisions.json');
+  await fs.writeFile(revPath, JSON.stringify(revisions, null, 2), 'utf-8');
+
+  const pendingCount = revisions.filter((r) => r.status === 'pending').length;
+  const updatedMeta = {
+    ...existingMeta,
+    revisionCount: revisions.length,
+    pendingRevisionCount: pendingCount,
+  };
+  await fs.writeFile(
+    path.join(docDir, 'metadata.json'),
+    JSON.stringify(updatedMeta, null, 2),
+    'utf-8'
+  );
+  return { revisions, metadata: updatedMeta };
+}
+
+export async function getDocumentRevisions(id) {
+  await getDocumentMetadata(id);
+  const docDir = resolveDocumentDir(id);
+  const revisions = await readRevisionsFile(docDir);
+  return revisions;
+}
+
+export async function syncDocumentRevisions(id, incomingPending = []) {
+  const existingMeta = await getDocumentMetadata(id);
+  const docDir = resolveDocumentDir(id);
+  const current = await readRevisionsFile(docDir);
+
+  const byTrackedId = new Map();
+  for (const rev of current) {
+    if (rev.trackedChangeId) {
+      byTrackedId.set(rev.trackedChangeId, rev);
+    }
+  }
+
+  const incomingIds = new Set();
+  const nextPending = [];
+
+  for (const item of incomingPending) {
+    if (!item || !item.trackedChangeId) continue;
+    incomingIds.add(item.trackedChangeId);
+    const existing = byTrackedId.get(item.trackedChangeId);
+
+    if (existing && existing.status !== 'pending') {
+      // Preserve decided historical revision
+      continue;
+    }
+
+    const record = {
+      revisionId: existing?.revisionId || uuidv4(),
+      documentId: id,
+      trackedChangeId: item.trackedChangeId,
+      commentId: item.commentId ?? existing?.commentId ?? null,
+      commentText: item.commentText ?? existing?.commentText ?? '',
+      originalContent: item.originalContent ?? '',
+      updatedContent: item.updatedContent ?? '',
+      modificationType: item.modificationType || existing?.modificationType || 'modification',
+      author: item.author || existing?.author || 'Document Reviewer',
+      timestamp: item.timestamp || existing?.timestamp || new Date().toISOString(),
+      status: 'pending',
+      resolvedAt: null,
+      resolvedBy: null,
+    };
+    nextPending.push(record);
+  }
+
+  // Keep all historical (accepted / rejected) revisions forever
+  const historical = current.filter((r) => r.status !== 'pending');
+  const merged = [...nextPending, ...historical].sort(
+    (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+  );
+
+  const { revisions } = await writeRevisionsAndCounts(docDir, existingMeta, merged);
+  return revisions;
+}
+
+export async function updateRevisionStatus(id, revisionId, { status, resolvedBy }) {
+  if (status !== 'accepted' && status !== 'rejected') {
+    const err = new Error('Status must be "accepted" or "rejected".');
+    err.status = 400;
+    throw err;
+  }
+  const existingMeta = await getDocumentMetadata(id);
+  const docDir = resolveDocumentDir(id);
+  const current = await readRevisionsFile(docDir);
+  const now = new Date().toISOString();
+
+  let found = false;
+  const updated = current.map((rev) => {
+    if (rev.revisionId === revisionId || rev.trackedChangeId === revisionId) {
+      found = true;
+      return {
+        ...rev,
+        status,
+        resolvedAt: now,
+        resolvedBy: resolvedBy || 'Document Reviewer',
+      };
+    }
+    return rev;
+  });
+
+  if (!found) {
+    const err = new Error('Revision not found.');
+    err.status = 404;
+    throw err;
+  }
+
+  const { revisions } = await writeRevisionsAndCounts(docDir, existingMeta, updated);
+  return revisions;
+}
+
+export async function bulkUpdateRevisionStatus(id, { status, resolvedBy }) {
+  if (status !== 'accepted' && status !== 'rejected') {
+    const err = new Error('Status must be "accepted" or "rejected".');
+    err.status = 400;
+    throw err;
+  }
+  const existingMeta = await getDocumentMetadata(id);
+  const docDir = resolveDocumentDir(id);
+  const current = await readRevisionsFile(docDir);
+  const now = new Date().toISOString();
+
+  const updated = current.map((rev) =>
+    rev.status === 'pending'
+      ? {
+          ...rev,
+          status,
+          resolvedAt: now,
+          resolvedBy: resolvedBy || 'Document Reviewer',
+        }
+      : rev
+  );
+
+  const { revisions } = await writeRevisionsAndCounts(docDir, existingMeta, updated);
+  return revisions;
 }

@@ -1072,7 +1072,7 @@ a {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) 320px;
   background: transparent;
 }
 
@@ -1080,19 +1080,36 @@ a {
   position: relative;
   min-width: 0;
   overflow: auto;
-  padding: 24px 32px;
+  padding: 24px 16px;
   background: transparent;
 }
 
 .superdoc-editor-host {
-  max-width: 860px;
+  width: fit-content;
+  min-width: min(100%, 820px);
+  max-width: 100%;
   margin: 0 auto;
   min-height: 100%;
   background: #ffffff;
   border: 1px solid rgba(63, 38, 20, 0.14);
   border-radius: var(--radius);
   box-shadow: 0 18px 48px rgba(40, 8, 0, 0.14);
-  overflow: hidden;
+  overflow: visible;
+}
+
+.superdoc-editor-host .floating-comments {
+  width: 252px !important;
+  min-width: 252px !important;
+  max-width: 252px !important;
+}
+
+.superdoc-editor-host .floating-comments .comments-dialog,
+.superdoc-editor-host .floating-comments .floating-comment,
+.superdoc-editor-host .floating-comments .comment-placeholder {
+  width: 252px !important;
+  min-width: 0 !important;
+  max-width: 252px !important;
+  box-sizing: border-box !important;
 }
 
 .editor-comments-pane {
@@ -1289,12 +1306,166 @@ a {
 
 /* Preserve SuperDoc inline comment highlights & hide overflow menu in preview */
 .superdoc-editor-host .superdoc-comment-highlight {
-  background: rgba(196, 80, 31, 0.18);
-  border-bottom: 2px solid var(--brand);
+  background: rgba(234, 179, 8, 0.22);
+  border-bottom: 2px solid #ca8a04;
+}
+
+.superdoc-editor-host ins,
+.superdoc-editor-host [data-track-insert],
+.superdoc-editor-host .superdoc-track-insert {
+  background: rgba(34, 197, 94, 0.16);
+  color: #166534;
+  text-decoration: underline;
+  text-decoration-color: rgba(22, 101, 52, 0.5);
+}
+
+.superdoc-editor-host del,
+.superdoc-editor-host [data-track-delete],
+.superdoc-editor-host .superdoc-track-delete {
+  color: #b42318;
+  background: rgba(180, 35, 24, 0.08);
+  text-decoration: line-through;
 }
 
 .preview-page [data-comment-action='overflow'] {
   display: none !important;
+}
+
+/* Mode & Sidebar Tabs for Track Changes & Review */
+.mode-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: rgba(250, 246, 238, 0.85);
+  border: 1px solid rgba(63, 38, 20, 0.18);
+}
+
+.mode-pill-btn {
+  border: none;
+  background: transparent;
+  color: #3f2614;
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.18s var(--ease), color 0.18s var(--ease);
+}
+
+.mode-pill-btn:hover:not(:disabled) {
+  background: rgba(244, 210, 186, 0.55);
+}
+
+.mode-pill-btn.active {
+  background: #280800;
+  color: #faf6ee;
+}
+
+.sidebar-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  width: 100%;
+}
+
+.sidebar-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(63, 38, 20, 0.16);
+  background: rgba(255, 253, 249, 0.72);
+  color: #3f2614;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.18s var(--ease), color 0.18s var(--ease);
+}
+
+.sidebar-tab-btn.active {
+  background: #280800;
+  border-color: #280800;
+  color: #faf6ee;
+}
+
+.sidebar-tab-btn.active .badge-neutral {
+  background: rgba(250, 246, 238, 0.18);
+  color: #faf6ee;
+  border-color: transparent;
+}
+
+.review-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.review-bulk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.revision-diff-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(250, 246, 238, 0.9);
+  border: 1px solid rgba(63, 38, 20, 0.1);
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.revision-del-text {
+  color: #b42318;
+  text-decoration: line-through;
+  background: rgba(180, 35, 24, 0.08);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.revision-ins-text {
+  color: #166534;
+  background: rgba(34, 197, 94, 0.16);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.revision-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.revision-history-section {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(63, 38, 20, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.revision-history-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #3f2614;
 }
 
 /* ============================================================================

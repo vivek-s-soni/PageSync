@@ -29,6 +29,10 @@ router.put(
   }),
   controller.saveDocument
 );
+router.get('/:id/revisions', controller.getRevisions);
+router.put('/:id/revisions/sync', controller.syncRevisions);
+router.patch('/:id/revisions/:revisionId/status', controller.updateRevisionStatus);
+router.post('/:id/revisions/bulk-status', controller.bulkUpdateRevisions);
 router.get('/:id/xml', controller.listXmlFiles);
 router.get('/:id/xml-download/*', controller.downloadXmlFile);
 router.get('/:id/xml/*', controller.getXmlFile);
