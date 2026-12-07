@@ -1098,18 +1098,31 @@ a {
 }
 
 .superdoc-editor-host .floating-comments {
-  width: 252px !important;
-  min-width: 252px !important;
-  max-width: 252px !important;
+  width: 244px !important;
+  min-width: 244px !important;
+  max-width: 244px !important;
+  z-index: 40 !important;
 }
 
 .superdoc-editor-host .floating-comments .comments-dialog,
 .superdoc-editor-host .floating-comments .floating-comment,
 .superdoc-editor-host .floating-comments .comment-placeholder {
-  width: 252px !important;
+  position: relative;
+  z-index: 41;
+  width: 244px !important;
   min-width: 0 !important;
-  max-width: 252px !important;
+  max-width: 244px !important;
   box-sizing: border-box !important;
+}
+
+@media (max-width: 1440px) {
+  .editor-workspace {
+    grid-template-columns: minmax(0, 1fr) 296px;
+  }
+
+  .superdoc-editor-host {
+    zoom: 0.85;
+  }
 }
 
 .editor-comments-pane {
