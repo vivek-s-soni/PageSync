@@ -1,15 +1,14 @@
-# DocxFlow — DOCX Document Editing, Review & Comment Management Demo
+# PageSync — DOCX Document Editing, Review & Section-Wise Comment Management
 
-A full-stack web application for uploading Microsoft Word (`.docx`) documents, editing content and attaching comments in the browser with **SuperDoc**, persisting edited `.docx` files on the local Node.js/Express server, rendering read-only Word-like previews with **`docx-preview`**, and inspecting extracted OOXML files (`word/document.xml`, `word/comments.xml`, etc.) via **JSZip**.
+A full-stack web application for uploading Microsoft Word (`.docx`) documents, editing content with Track Changes and section-wise comments in **SuperDoc**, reviewing/accepting/rejecting revisions in **Preview** (Original / Markup / Final), and inspecting extracted OOXML files (`word/document.xml`, `word/comments.xml`, etc.) via **JSZip**.
 
 ---
 
 ## Tech Stack
 
 - **Frontend:** React 18, Vite 6, JavaScript, CSS, Lucide Icons
-- **DOCX Editor & Comments:** `superdoc`
-- **Read-Only DOCX Preview:** `docx-preview`
-- **Backend:** Node.js, Express.js, Multer, JSZip, UUID
+- **DOCX Editor, Preview, Track Changes & Comments:** `superdoc` (`@2.36.0`)
+- **Backend:** Node.js, Express.js, Multer, JSZip, UUID, `concurrently`
 
 ---
 
@@ -22,11 +21,13 @@ docx-review-app/
 │   │   ├── components/
 │   │   │   ├── Dashboard.jsx        # Saved documents list, search, upload, delete confirmation
 │   │   │   ├── DocumentCard.jsx     # Individual document card with actions
-│   │   │   ├── DocumentEditor.jsx   # SuperDoc editor + dedicated comments sidebar + save
-│   │   │   ├── DocumentPreview.jsx  # Read-only docx-preview renderer
-│   │   │   └── XMLViewer.jsx        # Extracted OOXML file tree, syntax highlighting & comment summary
+│   │   │   ├── DocumentEditor.jsx      # SuperDoc editor + section-wise comments + auto-save on navigation
+│   │   │   ├── DocumentPreview.jsx     # SuperDoc review/preview (Original/Markup/Final) + Changes & Comments tabs
+│   │   │   ├── SectionCommentsList.jsx # Shared section-wise comment threads (reply, resolve/reopen, delete)
+│   │   │   └── XMLViewer.jsx           # Extracted OOXML file tree, syntax highlighting & comment summary
 │   │   ├── utils/
-│   │   │   └── api.js               # Safe Fetch API wrapper (prevents JSON parse crashes)
+│   │   │   ├── api.js                  # Safe Fetch API wrapper (prevents JSON parse crashes)
+│   │   │   └── sectionComments.js      # Bookmark-first & heading-fallback section-wise comment grouping
 │   │   ├── styles/
 │   │   │   └── app.css
 │   │   ├── App.jsx
