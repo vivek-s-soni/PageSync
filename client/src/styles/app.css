@@ -1347,6 +1347,23 @@ a {
   text-decoration: line-through;
 }
 
+/* Remove yellow comment highlight when commented text is edited (tracked insertion/deletion) */
+.superdoc-editor-host ins.superdoc-comment-highlight,
+.superdoc-editor-host ins.ts-cmt-run,
+.superdoc-editor-host ins .superdoc-comment-highlight,
+.superdoc-editor-host ins .ts-cmt-run,
+.superdoc-editor-host del.superdoc-comment-highlight,
+.superdoc-editor-host del.ts-cmt-run,
+.superdoc-editor-host del .superdoc-comment-highlight,
+.superdoc-editor-host del .ts-cmt-run,
+.superdoc-editor-host [data-track-insert] .ts-cmt-run,
+.superdoc-editor-host [data-track-delete] .ts-cmt-run,
+.superdoc-editor-host .superdoc-comment-highlight:has(ins, del, [data-track-insert], [data-track-delete]),
+.superdoc-editor-host .ts-cmt-run:has(ins, del, [data-track-insert], [data-track-delete]) {
+  background-color: transparent !important;
+  border-bottom: none !important;
+}
+
 .preview-page [data-comment-action='overflow'] {
   display: none !important;
 }
@@ -1537,6 +1554,10 @@ a {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.section-header-left svg {
+  flex-shrink: 0;
 }
 
 .section-header-title {

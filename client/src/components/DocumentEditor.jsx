@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SuperDoc } from 'superdoc';
 import 'superdoc/style.css';
 import {
@@ -15,11 +15,19 @@ import {
 import {
   fetchDocumentBlob,
   fetchDocumentMetadata,
+  fetchXmlFileContent,
   getDownloadUrl,
   saveDocumentBlob,
   syncRevisions,
 } from '../utils/api.js';
+import {
+  buildCommentThreads,
+  groupCommentsBySection,
+  parseXmlBookmarks,
+  parseXmlCommentAnchors,
+} from '../utils/sectionComments.js';
 import AutumnForestBackground from './AutumnForestBackground.jsx';
+import SectionCommentsList from './SectionCommentsList.jsx';
 
 function buildPendingRevisions(instance, fallbackAuthor) {
   const tcList = instance?.ui?.trackChanges?.list?.() || [];
@@ -90,6 +98,13 @@ export default function DocumentEditor({
   const [error, setError] = useState(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [commentCount, setCommentCount] = useState(initialDocument?.commentCount ?? 0);
+  const [commentItems, setCommentItems] = useState([]);
+  const [activeCommentId, setActiveCommentId] = useState(null);
+  const [replyDrafts, setReplyDrafts] = useState({});
+  const [busyThreadId, setBusyThreadId] = useState(null);
+  const [collapsedSections, setCollapsedSections] = useState({});
+  const [docStructureTick, setDocStructureTick] = useState(0);
+  const [structureCatalog, setStructureCatalog] = useState({ bookmarks: [], blocks: [] });
   const [trackedCount, setTrackedCount] = useState(initialDocument?.pendingRevisionCount ?? 0);
   const [editorMode, setEditorMode] = useState('suggesting');
   const [hasSelection, setHasSelection] = useState(false);
@@ -98,12 +113,59 @@ export default function DocumentEditor({
   // Dedicated empty DOM containers owned exclusively by SuperDoc (no React children)
   const toolbarHostRef = useRef(null);
   const editorHostRef = useRef(null);
-  const commentsHostRef = useRef(null);
 
   const superdocRef = useRef(null);
   const reviewerNameRef = useRef(reviewerName);
   reviewerNameRef.current = reviewerName;
   const syncTimerRef = useRef(null);
+  const xmlBookmarksRef = useRef([]);
+  const xmlCommentAnchorsRef = useRef(null);
+
+  const threads = useMemo(() => buildCommentThreads(commentItems), [commentItems]);
+  const sectionGroups = useMemo(
+    () =>
+      groupCommentsBySection(
+        threads,
+        superdocRef.current,
+        editorHostRef.current,
+        structureCatalog,
+        xmlBookmarksRef.current,
+        xmlCommentAnchorsRef.current
+      ),
+    [threads, docStructureTick, structureCatalog]
+  );
+
+  const refreshStructureCatalog = useCallback(async (instance) => {
+    const target = instance || superdocRef.current;
+    const doc = target?.activeEditor?.doc;
+    if (!doc) return;
+    try {
+      const [bmRes, blkRes] = await Promise.all([
+        doc.bookmarks?.list?.().catch(() => null),
+        doc.blocks?.list?.({ includeText: true }).catch(() => null),
+      ]);
+      setStructureCatalog({
+        bookmarks: Array.isArray(bmRes?.items) ? bmRes.items : [],
+        blocks: Array.isArray(blkRes?.blocks) ? blkRes.blocks : [],
+      });
+    } catch {
+      // ignore if editor is tearing down
+    }
+  }, []);
+
+  const refreshCommentList = useCallback((instance) => {
+    const target = instance || superdocRef.current;
+    if (!target?.ui?.comments?.list) return;
+    try {
+      const latest = target.ui.comments.list();
+      if (Array.isArray(latest)) {
+        setCommentItems(latest);
+        setCommentCount(latest.filter((c) => c && !c.trackedChange && !c.parentCommentId).length);
+      }
+    } catch {
+      // ignore if editor is tearing down
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -113,30 +175,34 @@ export default function DocumentEditor({
 
     const toolbarEl = toolbarHostRef.current;
     const editorEl = editorHostRef.current;
-    const commentsEl = commentsHostRef.current;
 
     async function mountEditor() {
       setLoading(true);
       setEditorReady(false);
       setError(null);
       setHasUnsavedChanges(false);
+      setCommentItems([]);
+      setActiveCommentId(null);
+      setReplyDrafts({});
 
       // Clear any leftover third-party DOM nodes before mounting
       if (toolbarEl) toolbarEl.innerHTML = '';
       if (editorEl) editorEl.innerHTML = '';
-      if (commentsEl) commentsEl.innerHTML = '';
 
       try {
-        const [meta, blob] = await Promise.all([
+        const [meta, blob, docXmlData] = await Promise.all([
           fetchDocumentMetadata(documentId),
           fetchDocumentBlob(documentId),
+          fetchXmlFileContent(documentId, 'word/document.xml').catch(() => null),
         ]);
 
         if (cancelled) return;
+        xmlBookmarksRef.current = parseXmlBookmarks(docXmlData?.content || '');
+        xmlCommentAnchorsRef.current = parseXmlCommentAnchors(docXmlData?.content || '');
         setDocMeta(meta);
         setCommentCount(meta.commentCount ?? 0);
 
-        if (!editorEl || !toolbarEl || !commentsEl) return;
+        if (!editorEl || !toolbarEl) return;
 
         const file = new File([blob], meta.name, {
           type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -179,17 +245,21 @@ export default function DocumentEditor({
             setEditorReady(true);
             setLoading(false);
 
-            // Mount SuperDoc's built-in Comments List into our dedicated sidebar container
-            instance.addCommentsList(commentsEl);
-
             if (instance.ui?.comments?.observe) {
               stopCommentsObs = instance.ui.comments.observe((snapshot) => {
                 if (cancelled) return;
                 if (Array.isArray(snapshot?.items)) {
-                  setCommentCount(snapshot.items.length);
+                  setCommentItems(snapshot.items);
+                  setCommentCount(
+                    snapshot.items.filter((c) => c && !c.trackedChange && !c.parentCommentId).length
+                  );
+                  setDocStructureTick((t) => t + 1);
                 }
               });
             }
+            refreshCommentList(instance);
+            refreshStructureCatalog(instance);
+            setDocStructureTick((t) => t + 1);
 
             if (instance.ui?.selection?.observe) {
               stopSelectionObs = instance.ui.selection.observe((snapshot) => {
@@ -215,11 +285,16 @@ export default function DocumentEditor({
           onEditorUpdate: () => {
             if (!cancelled) {
               setHasUnsavedChanges(true);
+              refreshStructureCatalog(instance);
+              setDocStructureTick((t) => t + 1);
             }
           },
           onCommentsUpdate: () => {
             if (!cancelled) {
               setHasUnsavedChanges(true);
+              refreshCommentList(instance);
+              refreshStructureCatalog(instance);
+              setDocStructureTick((t) => t + 1);
             }
           },
           onContentError: ({ error: contentErr }) => {
@@ -294,9 +369,8 @@ export default function DocumentEditor({
 
       if (toolbarEl) toolbarEl.innerHTML = '';
       if (editorEl) editorEl.innerHTML = '';
-      if (commentsEl) commentsEl.innerHTML = '';
     };
-  }, [documentId]);
+  }, [documentId, refreshCommentList, refreshStructureCatalog]);
 
   const handleReviewerChange = async (e) => {
     const nextName = e.target.value;
@@ -370,6 +444,13 @@ export default function DocumentEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSave]);
 
+  const navigateWithAutoSave = async (action) => {
+    if (hasUnsavedChanges && editorReady && !saving) {
+      await handleSave();
+    }
+    action();
+  };
+
   const handleToggleEditorMode = (nextMode) => {
     const instance = superdocRef.current;
     setEditorMode(nextMode);
@@ -379,6 +460,85 @@ export default function DocumentEditor({
       } catch {
         // ignore if mode switch fails before ready
       }
+    }
+  };
+
+  const toggleSection = (sectionKey) => {
+    setCollapsedSections((prev) => ({
+      ...prev,
+      [sectionKey]: !prev[sectionKey],
+    }));
+  };
+
+  const handleSelectThread = async (commentId) => {
+    setActiveCommentId(commentId);
+    const instance = superdocRef.current;
+    if (!instance?.ui?.comments) return;
+    try {
+      instance.ui.comments.setActive(commentId);
+      await instance.ui.comments.scrollTo(commentId);
+    } catch {
+      // ignore if anchor cannot scroll
+    }
+  };
+
+  const handleReplySubmit = async (threadId, e) => {
+    e?.preventDefault();
+    const instance = superdocRef.current;
+    const text = (replyDrafts[threadId] || '').trim();
+    if (!instance?.ui?.comments || !text || busyThreadId) return;
+
+    setBusyThreadId(threadId);
+    setError(null);
+    try {
+      const name = reviewerName.trim() || 'Document Reviewer';
+      const emailSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '.') || 'reviewer';
+      await instance.setUser?.({
+        name,
+        email: `${emailSlug}@example.com`,
+      });
+
+      const receipt = await Promise.resolve(instance.ui.comments.reply(threadId, { text }));
+      if (receipt && (receipt.success === false || receipt.ok === false)) {
+        throw new Error(receipt.failure?.message || receipt.reason || 'Failed to post reply.');
+      }
+
+      setReplyDrafts((prev) => ({ ...prev, [threadId]: '' }));
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+    } catch (err) {
+      notify?.('error', err.message || 'Unable to post reply.');
+    } finally {
+      setBusyThreadId(null);
+    }
+  };
+
+  const handleResolveToggle = async (thread) => {
+    const instance = superdocRef.current;
+    const threadId = thread.commentId;
+    if (!instance?.ui?.comments || !threadId || busyThreadId) return;
+
+    const isResolved = thread.status === 'resolved';
+    setBusyThreadId(threadId);
+    setError(null);
+    try {
+      const receipt = await Promise.resolve(
+        isResolved ? instance.ui.comments.reopen(threadId) : instance.ui.comments.resolve(threadId)
+      );
+      if (receipt && (receipt.success === false || receipt.ok === false)) {
+        throw new Error(
+          receipt.failure?.message ||
+            receipt.reason ||
+            `Failed to ${isResolved ? 'reopen' : 'resolve'} comment.`
+        );
+      }
+
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+    } catch (err) {
+      notify?.('error', err.message || 'Unable to update comment status.');
+    } finally {
+      setBusyThreadId(null);
     }
   };
 
@@ -408,7 +568,7 @@ export default function DocumentEditor({
       <AutumnForestBackground />
       <header className="topbar">
         <div className="topbar-left">
-          <button type="button" className="btn btn-secondary" onClick={onBack}>
+          <button type="button" className="btn btn-secondary" onClick={() => navigateWithAutoSave(onBack)}>
             <ArrowLeft size={15} />
             Back to Dashboard
           </button>
@@ -455,7 +615,7 @@ export default function DocumentEditor({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => onOpenPreview({ id: documentId, ...(docMeta || {}) })}
+            onClick={() => navigateWithAutoSave(() => onOpenPreview({ id: documentId, ...(docMeta || {}) }))}
           >
             <GitCompare size={15} />
             Review Changes{trackedCount > 0 ? ` (${trackedCount})` : ''}
@@ -464,7 +624,7 @@ export default function DocumentEditor({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => onOpenPreview({ id: documentId, ...(docMeta || {}) })}
+            onClick={() => navigateWithAutoSave(() => onOpenPreview({ id: documentId, ...(docMeta || {}) }))}
           >
             <Eye size={15} />
             Preview
@@ -473,7 +633,7 @@ export default function DocumentEditor({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => onOpenXml({ id: documentId, ...(docMeta || {}) })}
+            onClick={() => navigateWithAutoSave(() => onOpenXml({ id: documentId, ...(docMeta || {}) }))}
           >
             <Code2 size={15} />
             Inspect XML
@@ -591,11 +751,25 @@ export default function DocumentEditor({
             </button>
           </div>
           <div className="comments-pane-tip">
-            Select text to attach a comment. Reply to threads or mark comments resolved directly
-            below.
+            Select text to attach a comment. Comments are grouped by document section below.
           </div>
-          {/* Dedicated empty host for SuperDoc comments sidebar */}
-          <div ref={commentsHostRef} className="superdoc-comments-host" />
+          <div className="superdoc-comments-host" style={{ overflowY: 'auto' }}>
+            <SectionCommentsList
+              ready={editorReady}
+              sectionGroups={sectionGroups}
+              collapsedSections={collapsedSections}
+              onToggleSection={toggleSection}
+              activeCommentId={activeCommentId}
+              replyDrafts={replyDrafts}
+              busyThreadId={busyThreadId}
+              onSelectThread={handleSelectThread}
+              onResolveToggle={handleResolveToggle}
+              onReplySubmit={handleReplySubmit}
+              onReplyDraftChange={(threadId, value) =>
+                setReplyDrafts((prev) => ({ ...prev, [threadId]: value }))
+              }
+            />
+          </div>
         </aside>
       </div>
     </div>

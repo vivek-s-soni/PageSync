@@ -212,6 +212,58 @@ export function parseXmlBookmarks(documentXml) {
   return results;
 }
 
+/**
+ * Extracts comment anchor paragraph IDs (`w:commentRangeStart` / `w:commentReference` -> `w14:paraId`)
+ * from `word/document.xml` as a fallback when SuperDoc's live target/DOM omits an anchor.
+ */
+export function parseXmlCommentAnchors(documentXml) {
+  const byId = new Map();
+  const seqById = new Map();
+  const paragraphs = [];
+  if (!documentXml || typeof documentXml !== 'string') {
+    return { byId, seqById, paragraphs };
+  }
+
+  const tokenRegex = /<w:p(?:\s+([^>]*))?>|<\/w:p>|<w:commentRangeStart\s+([^>]*)\/?>|<w:commentReference\s+([^>]*)\/?>/g;
+  let currentParaId = null;
+  let currentParaSeq = -1;
+  let nextParaSeq = 0;
+  const pendingIds = [];
+
+  let m;
+  while ((m = tokenRegex.exec(documentXml)) !== null) {
+    if (m[0].startsWith('<w:p')) {
+      const attrs = m[1] || '';
+      const paraMatch = /\bw14:paraId="([^"]*)"/.exec(attrs) || /\bw:rsidR="([^"]*)"/.exec(attrs);
+      currentParaId = paraMatch ? paraMatch[1] : null;
+      currentParaSeq = nextParaSeq++;
+      paragraphs.push({ seq: currentParaSeq, paraId: currentParaId });
+
+      while (pendingIds.length > 0) {
+        const cid = pendingIds.shift();
+        if (currentParaId && !byId.has(cid)) byId.set(cid, currentParaId);
+        if (!seqById.has(cid)) seqById.set(cid, currentParaSeq);
+      }
+    } else if (m[0] === '</w:p>') {
+      currentParaId = null;
+      currentParaSeq = -1;
+    } else {
+      const attrs = m[2] || m[3] || '';
+      const idMatch = /\bw:id="([^"]*)"/.exec(attrs);
+      const cid = idMatch ? idMatch[1].trim() : '';
+      if (!cid) continue;
+      if (currentParaSeq >= 0) {
+        if (currentParaId && !byId.has(cid)) byId.set(cid, currentParaId);
+        if (!seqById.has(cid)) seqById.set(cid, currentParaSeq);
+      } else {
+        pendingIds.push(cid);
+      }
+    }
+  }
+
+  return { byId, seqById, paragraphs };
+}
+
 function resolveBookmarkTitle(blockId, ordinal, blockInfoById, orderedBlocks) {
   if (blockId && blockInfoById.has(String(blockId))) {
     const info = blockInfoById.get(String(blockId));
@@ -311,7 +363,8 @@ export function extractDocumentSectionsAndAnchors(
   instance,
   editorHostEl = null,
   superdocCatalog = null,
-  xmlBookmarks = null
+  xmlBookmarks = null,
+  xmlCommentAnchors = null
 ) {
   const pmDoc = instance?.activeEditor?.state?.doc || null;
   const orderedBlocks = [];
@@ -319,76 +372,151 @@ export function extractDocumentSectionsAndAnchors(
   const blockOrdinalMap = new Map();
   const domRunOrderByBlock = new Map();
   const domCommentFirstRun = new Map();
+  const pmCommentPos = new Map();
   const pmRawBookmarks = [];
   const pmHeadings = [];
 
-  // 1. Primary block index from SuperDoc Document API (`blocks.list`)
+  // 1. Traverse ProseMirror document in true linear order first so top-level paragraphs,
+  //    headings, tables, and table-cell paragraphs all share one monotonic ordinal scale.
+  const catalogById = new Map();
   const catalogBlocks = Array.isArray(superdocCatalog?.blocks) ? superdocCatalog.blocks : [];
-  catalogBlocks.forEach((blk, idx) => {
+  for (const blk of catalogBlocks) {
     const bid = blk.nodeId || blk.blockId || blk.id;
-    const ord = typeof blk.ordinal === 'number' ? blk.ordinal : idx;
-    const entry = { ...blk, nodeId: bid ? String(bid) : `blk-${ord}`, ordinal: ord };
-    orderedBlocks.push(entry);
-    if (bid) {
-      blockInfoById.set(String(bid), entry);
-      blockOrdinalMap.set(String(bid), ord);
-    }
-  });
+    if (bid) catalogById.set(String(bid), blk);
+  }
 
-  // 2. Supplement from ProseMirror tree (if blocks.list was empty, use top-level PM blocks in order)
   let pmSeqOrd = 0;
+  let lastBlockOrd = 0;
+  const recordPmCommentId = (rawCid, ord) => {
+    if (!rawCid) return;
+    const clean = String(rawCid).trim();
+    if (clean && !pmCommentPos.has(clean)) {
+      pmCommentPos.set(clean, ord * ORDINAL_STRIDE);
+    }
+  };
+
   if (pmDoc && typeof pmDoc.descendants === 'function') {
     pmDoc.descendants((node) => {
-      if (!node.isTextblock) return;
       const attrs = node.attrs || {};
       const blockId = attrs.blockId || attrs.id || attrs.paraId;
-      const ord = pmSeqOrd++;
-      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      const sid = blockId ? String(blockId) : null;
 
-      if (blockId) {
-        const sid = String(blockId);
-        if (!blockOrdinalMap.has(sid)) {
-          blockOrdinalMap.set(sid, ord);
+      if (!node.isTextblock) {
+        if (sid && !blockOrdinalMap.has(sid)) {
+          blockOrdinalMap.set(sid, pmSeqOrd);
         }
-        if (!blockInfoById.has(sid)) {
-          const entry = {
-            nodeId: sid,
-            ordinal: blockOrdinalMap.get(sid),
-            nodeType: node.type?.name || 'paragraph',
-            styleId: attrs.styleId || attrs.pStyle || null,
-            headingLevel: isHeadingNode(node) ? getHeadingLevel(node) : undefined,
-            text,
-          };
-          blockInfoById.set(sid, entry);
-          orderedBlocks.push(entry);
+        // Check inline comment nodes (e.g. comment anchors/references)
+        if (/comment/i.test(node.type?.name || '')) {
+          recordPmCommentId(attrs.commentId || attrs.id, lastBlockOrd);
+          if (Array.isArray(attrs.commentIds)) {
+            attrs.commentIds.forEach((cid) => recordPmCommentId(cid, lastBlockOrd));
+          }
         }
+        return;
+      }
+
+      const ord = pmSeqOrd++;
+      lastBlockOrd = ord;
+      const cat = sid ? catalogById.get(sid) : null;
+      const text = (node.textContent || cat?.text || cat?.textPreview || '').replace(/\s+/g, ' ').trim();
+
+      if (sid) {
+        blockOrdinalMap.set(sid, ord);
+        const entry = {
+          nodeId: sid,
+          ordinal: ord,
+          nodeType: cat?.nodeType || node.type?.name || 'paragraph',
+          styleId: cat?.styleId || attrs.styleId || attrs.pStyle || null,
+          headingLevel: cat?.headingLevel ?? (isHeadingNode(node) ? getHeadingLevel(node) : undefined),
+          text,
+        };
+        blockInfoById.set(sid, entry);
+        orderedBlocks.push(entry);
       }
 
       for (const bm of collectBookmarkNamesFromNode(node)) {
-        const bid = blockId ? String(blockId) : null;
-        const bOrd = bid && blockOrdinalMap.has(bid) ? blockOrdinalMap.get(bid) : ord;
         pmRawBookmarks.push({
           name: bm.name,
-          pos: bOrd * ORDINAL_STRIDE + (bm.offset ?? 0),
-          endPos: bOrd * ORDINAL_STRIDE + (bm.offset ?? 0),
-          ordinal: bOrd,
-          blockId: bid,
+          pos: ord * ORDINAL_STRIDE + (bm.offset ?? 0),
+          endPos: ord * ORDINAL_STRIDE + (bm.offset ?? 0),
+          ordinal: ord,
+          blockId: sid,
           offset: bm.offset ?? 0,
         });
       }
 
-      if (isHeadingNode(node) && text) {
-        const bid = blockId ? String(blockId) : null;
-        const bOrd = bid && blockOrdinalMap.has(bid) ? blockOrdinalMap.get(bid) : ord;
+      if ((isHeadingNode(node) || cat?.headingLevel || /heading/i.test(cat?.styleId || '')) && text) {
         pmHeadings.push({
-          key: `sec:${pmHeadings.length}:${bOrd}`,
+          key: `sec:${pmHeadings.length}:${ord}`,
           title: text,
-          level: getHeadingLevel(node),
-          pos: bOrd * ORDINAL_STRIDE,
-          blockId: bid,
+          level: cat?.headingLevel || getHeadingLevel(node),
+          pos: ord * ORDINAL_STRIDE,
+          blockId: sid,
+        });
+      }
+
+      // Scan child inline nodes & marks inside this textblock for comment marks
+      if (typeof node.descendants === 'function') {
+        node.descendants((child) => {
+          if (/comment/i.test(child.type?.name || '')) {
+            const cAttrs = child.attrs || {};
+            recordPmCommentId(cAttrs.commentId || cAttrs.id, ord);
+            if (Array.isArray(cAttrs.commentIds)) {
+              cAttrs.commentIds.forEach((cid) => recordPmCommentId(cid, ord));
+            }
+          }
+          if (Array.isArray(child.marks)) {
+            for (const mark of child.marks) {
+              const mName = mark.type?.name || '';
+              const mAttrs = mark.attrs || {};
+              if (/comment/i.test(mName) || mAttrs.commentId || mAttrs.commentIds) {
+                recordPmCommentId(mAttrs.commentId || mAttrs.id, ord);
+                if (Array.isArray(mAttrs.commentIds)) {
+                  mAttrs.commentIds.forEach((cid) => recordPmCommentId(cid, ord));
+                } else if (typeof mAttrs.commentIds === 'string') {
+                  mAttrs.commentIds.split(/[\s,]+/).forEach((cid) => recordPmCommentId(cid, ord));
+                }
+              }
+            }
+          }
         });
       }
     });
+  }
+
+  // 2. Fallback to SuperDoc Document API (`blocks.list`) only when ProseMirror blocks are unavailable
+  if (orderedBlocks.length === 0) {
+    catalogBlocks.forEach((blk, idx) => {
+      const bid = blk.nodeId || blk.blockId || blk.id;
+      const ord = typeof blk.ordinal === 'number' ? blk.ordinal : idx;
+      const entry = { ...blk, nodeId: bid ? String(bid) : `blk-${ord}`, ordinal: ord };
+      orderedBlocks.push(entry);
+      if (bid) {
+        blockInfoById.set(String(bid), entry);
+        blockOrdinalMap.set(String(bid), ord);
+      }
+    });
+  }
+
+  // 2b. Index every XML paragraph (including table-cell paragraphs on unrendered pages)
+  //     onto the unified monotonic ordinal scale using known top-level block anchors.
+  const xmlSeqPosMap = new Map();
+  if (Array.isArray(xmlCommentAnchors?.paragraphs)) {
+    let lastKnownOrd = 0;
+    let subIdx = 0;
+    for (const xp of xmlCommentAnchors.paragraphs) {
+      if (xp.paraId && blockOrdinalMap.has(xp.paraId)) {
+        lastKnownOrd = blockOrdinalMap.get(xp.paraId);
+        subIdx = 0;
+        xmlSeqPosMap.set(xp.seq, lastKnownOrd * ORDINAL_STRIDE);
+      } else {
+        const approxOrd = lastKnownOrd + (++subIdx) / 100000;
+        xmlSeqPosMap.set(xp.seq, approxOrd * ORDINAL_STRIDE);
+        if (xp.paraId && !blockOrdinalMap.has(xp.paraId)) {
+          blockOrdinalMap.set(xp.paraId, approxOrd);
+        }
+      }
+    }
   }
 
   // 3. Scan rendered DOM in document order for table-cell / fallback block & comment positions
@@ -414,7 +542,20 @@ export function extractDocumentSectionsAndAnchors(
 
       const rawCids = el.getAttribute('data-comment-ids') || el.getAttribute('data-comment-id') || '';
       if (rawCids) {
-        const approxOrd = bid && blockOrdinalMap.has(bid) ? blockOrdinalMap.get(bid) : lastTopOrdinal;
+        let resolvedBid = bid;
+        if (!resolvedBid) {
+          const ancestorRun = el.closest('[data-run-id], [data-block-id]');
+          if (ancestorRun) {
+            resolvedBid =
+              (ancestorRun.getAttribute('data-run-id') || '').split(':')[0] ||
+              ancestorRun.getAttribute('data-block-id') ||
+              '';
+          }
+        }
+        const approxOrd =
+          resolvedBid && blockOrdinalMap.has(resolvedBid)
+            ? blockOrdinalMap.get(resolvedBid)
+            : lastTopOrdinal;
         const coord = approxOrd * ORDINAL_STRIDE;
         for (const cid of rawCids.split(/[\s,]+/)) {
           const clean = cid.trim();
@@ -575,6 +716,9 @@ export function extractDocumentSectionsAndAnchors(
     detectionMode,
     blockOrdinalMap,
     domCommentFirstRun,
+    pmCommentPos,
+    xmlCommentAnchors,
+    xmlSeqPosMap,
     toUnifiedPos,
   };
 }
@@ -584,7 +728,7 @@ export function extractDocumentSectionsAndAnchors(
  */
 function resolveCommentAnchorPosition(
   thread,
-  { domCommentFirstRun, toUnifiedPos }
+  { domCommentFirstRun, pmCommentPos, xmlCommentAnchors, xmlSeqPosMap, toUnifiedPos }
 ) {
   // 1. Authoritative SuperDoc CommentInfo TextTarget (first segment = start of comment anchor)
   const firstSeg = thread.target?.segments?.[0];
@@ -602,12 +746,46 @@ function resolveCommentAnchorPosition(
     if (typeof pos === 'number') return pos;
   }
 
-  // 2. Fallback to rendered highlight DOM order mapped through blockOrdinalMap
-  const candidateIds = [thread.commentId, thread.importedId, thread.rawOoxmlId].filter(Boolean);
+  const candidateIds = [
+    thread.commentId,
+    thread.importedId,
+    thread.rawOoxmlId,
+    thread.id,
+    thread.rootCommentId,
+  ].filter(Boolean);
+
+  // 2. In-memory ProseMirror comment marks / inline comment nodes (covers unrendered pages)
+  if (pmCommentPos) {
+    for (const cid of candidateIds) {
+      const pos = pmCommentPos.get(String(cid));
+      if (typeof pos === 'number') return pos;
+    }
+  }
+
+  // 3. Fallback to rendered highlight DOM order mapped through blockOrdinalMap
   for (const cid of candidateIds) {
     const domHit = domCommentFirstRun.get(String(cid));
     if (domHit && typeof domHit.coord === 'number') {
       return domHit.coord;
+    }
+  }
+
+  // 4. OOXML <w:commentRangeStart> -> enclosing w14:paraId / XML paragraph sequence fallback
+  if (xmlCommentAnchors?.byId) {
+    for (const cid of candidateIds) {
+      const paraId = xmlCommentAnchors.byId.get(String(cid));
+      if (paraId) {
+        const pos = toUnifiedPos(paraId, 0);
+        if (typeof pos === 'number') return pos;
+      }
+    }
+  }
+  if (xmlCommentAnchors?.seqById && xmlSeqPosMap) {
+    for (const cid of candidateIds) {
+      const seq = xmlCommentAnchors.seqById.get(String(cid));
+      if (typeof seq === 'number' && xmlSeqPosMap.has(seq)) {
+        return xmlSeqPosMap.get(seq);
+      }
     }
   }
 
@@ -623,10 +801,17 @@ export function groupCommentsBySection(
   instance,
   editorHostEl = null,
   superdocCatalog = null,
-  xmlBookmarks = null
+  xmlBookmarks = null,
+  xmlCommentAnchors = null
 ) {
-  const { sections, detectionMode, domCommentFirstRun, toUnifiedPos } =
-    extractDocumentSectionsAndAnchors(instance, editorHostEl, superdocCatalog, xmlBookmarks);
+  const { sections, detectionMode, domCommentFirstRun, pmCommentPos, xmlSeqPosMap, toUnifiedPos } =
+    extractDocumentSectionsAndAnchors(
+      instance,
+      editorHostEl,
+      superdocCatalog,
+      xmlBookmarks,
+      xmlCommentAnchors
+    );
 
   const sectionBuckets = new Map();
   for (const sec of sections) {
@@ -648,7 +833,7 @@ export function groupCommentsBySection(
   for (const thread of threads) {
     const anchorPos = resolveCommentAnchorPosition(
       thread,
-      { domCommentFirstRun, toUnifiedPos }
+      { domCommentFirstRun, pmCommentPos, xmlCommentAnchors, xmlSeqPosMap, toUnifiedPos }
     );
 
     if (anchorPos === null) {
@@ -717,4 +902,59 @@ export function groupCommentsBySection(
   }
 
   return groups;
+}
+
+/**
+ * Formats a SuperDoc comment timestamp for sidebar display.
+ */
+export function formatCommentTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+/**
+ * Groups flat SuperDoc CommentInfo items into top-level threads with nested replies,
+ * excluding tracked changes.
+ */
+export function buildCommentThreads(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+
+  const byId = new Map();
+  const roots = [];
+  const repliesByParent = new Map();
+
+  for (const item of items) {
+    if (!item || item.trackedChange) continue;
+    const id = item.commentId;
+    if (!id) continue;
+    byId.set(id, item);
+  }
+
+  for (const item of items) {
+    if (!item || item.trackedChange) continue;
+    const id = item.commentId;
+    if (!id) continue;
+    const parentId =
+      item.parentCommentId ||
+      (item.rootCommentId && item.rootCommentId !== id ? item.rootCommentId : null);
+    if (parentId && byId.has(parentId)) {
+      const list = repliesByParent.get(parentId) || [];
+      list.push(item);
+      repliesByParent.set(parentId, list);
+    } else {
+      roots.push(item);
+    }
+  }
+
+  return roots.map((root) => ({
+    ...root,
+    replies: repliesByParent.get(root.commentId) || [],
+  }));
 }

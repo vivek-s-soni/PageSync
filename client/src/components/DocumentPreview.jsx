@@ -33,7 +33,14 @@ import {
   syncRevisions,
   updateRevisionStatus,
 } from '../utils/api.js';
-import { groupCommentsBySection, parseXmlBookmarks } from '../utils/sectionComments.js';
+import {
+  buildCommentThreads,
+  formatCommentTime,
+  groupCommentsBySection,
+  parseXmlBookmarks,
+  parseXmlCommentAnchors,
+} from '../utils/sectionComments.js';
+import SectionCommentsList from './SectionCommentsList.jsx';
 import AutumnForestBackground from './AutumnForestBackground.jsx';
 
 function buildTrackedPayload(instance, commentsList = []) {
@@ -91,50 +98,76 @@ function triggerBlobDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function formatCommentTime(ms) {
-  if (!ms) return '';
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
+function groupPairedRevisions(revs) {
+  if (!Array.isArray(revs) || revs.length === 0) return [];
 
-function buildCommentThreads(items) {
-  if (!Array.isArray(items) || items.length === 0) return [];
+  // 1. Merge consecutive same-type revisions (e.g. word-by-word insertions/deletions in a line/paragraph)
+  const merged = [];
+  for (const rev of revs) {
+    const prev = merged[merged.length - 1];
+    const sameAuthor = prev && (prev.author || '') === (rev.author || '');
+    const sameType = prev && prev.modificationType === rev.modificationType;
+    const closeInTime =
+      prev && Math.abs((Number(prev.timestamp) || 0) - (Number(rev.timestamp) || 0)) <= 60_000;
 
-  const byId = new Map();
-  const roots = [];
-  const repliesByParent = new Map();
-
-  for (const item of items) {
-    if (!item || item.trackedChange) continue;
-    const id = item.commentId;
-    if (!id) continue;
-    byId.set(id, item);
-  }
-
-  for (const item of items) {
-    if (!item || item.trackedChange) continue;
-    const id = item.commentId;
-    if (!id) continue;
-    const parentId = item.parentCommentId || (item.rootCommentId && item.rootCommentId !== id ? item.rootCommentId : null);
-    if (parentId && byId.has(parentId)) {
-      const list = repliesByParent.get(parentId) || [];
-      list.push(item);
-      repliesByParent.set(parentId, list);
+    if (prev && sameAuthor && sameType && closeInTime) {
+      const prevItems = prev.pairedRevisions || [prev];
+      const joinText = (a, b) => {
+        if (!a) return b || '';
+        if (!b) return a || '';
+        return /\s$/.test(a) || /^\s/.test(b) ? `${a}${b}` : `${a} ${b}`;
+      };
+      merged[merged.length - 1] = {
+        ...prev,
+        revisionId: `${prev.revisionId}+${rev.revisionId}`,
+        originalContent:
+          rev.modificationType === 'deletion'
+            ? joinText(prev.originalContent, rev.originalContent)
+            : prev.originalContent,
+        updatedContent:
+          rev.modificationType === 'insertion'
+            ? joinText(prev.updatedContent, rev.updatedContent)
+            : prev.updatedContent,
+        pairedRevisions: [...prevItems, rev],
+        commentText: prev.commentText || rev.commentText || '',
+      };
     } else {
-      roots.push(item);
+      merged.push(rev);
     }
   }
 
-  return roots.map((root) => ({
-    ...root,
-    replies: repliesByParent.get(root.commentId) || [],
-  }));
+  // 2. Pair adjacent opposite-type revisions (insertion + deletion) into Before/After replacements
+  const grouped = [];
+  for (let i = 0; i < merged.length; i++) {
+    const cur = merged[i];
+    const next = i + 1 < merged.length ? merged[i + 1] : null;
+    const isOppositePair =
+      next &&
+      ((cur.modificationType === 'insertion' && next.modificationType === 'deletion') ||
+        (cur.modificationType === 'deletion' && next.modificationType === 'insertion')) &&
+      (cur.author || '') === (next.author || '') &&
+      Math.abs((Number(cur.timestamp) || 0) - (Number(next.timestamp) || 0)) <= 60_000;
+
+    if (isOppositePair) {
+      const insRev = cur.modificationType === 'insertion' ? cur : next;
+      const delRev = cur.modificationType === 'deletion' ? cur : next;
+      const curItems = cur.pairedRevisions || [cur];
+      const nextItems = next.pairedRevisions || [next];
+      grouped.push({
+        ...cur,
+        revisionId: `${cur.revisionId}+${next.revisionId}`,
+        modificationType: 'replacement',
+        originalContent: delRev.originalContent || '',
+        updatedContent: insRev.updatedContent || '',
+        pairedRevisions: [...curItems, ...nextItems],
+        commentText: cur.commentText || next.commentText || '',
+      });
+      i++;
+    } else {
+      grouped.push(cur);
+    }
+  }
+  return grouped;
 }
 
 export default function DocumentPreview({
@@ -177,6 +210,7 @@ export default function DocumentPreview({
   const decisionInFlightRef = useRef(false);
   const selectionCaptureRef = useRef(null);
   const xmlBookmarksRef = useRef([]);
+  const xmlCommentAnchorsRef = useRef(null);
 
   const threads = useMemo(() => buildCommentThreads(commentItems), [commentItems]);
   const sectionGroups = useMemo(
@@ -186,16 +220,17 @@ export default function DocumentPreview({
         superdocRef.current,
         editorHostRef.current,
         structureCatalog,
-        xmlBookmarksRef.current
+        xmlBookmarksRef.current,
+        xmlCommentAnchorsRef.current
       ),
     [threads, docStructureTick, structureCatalog]
   );
   const pendingRevisions = useMemo(
-    () => revisions.filter((r) => r.status === 'pending'),
+    () => groupPairedRevisions(revisions.filter((r) => r.status === 'pending')),
     [revisions]
   );
   const historicalRevisions = useMemo(
-    () => revisions.filter((r) => r.status !== 'pending'),
+    () => groupPairedRevisions(revisions.filter((r) => r.status !== 'pending')),
     [revisions]
   );
 
@@ -269,6 +304,7 @@ export default function DocumentPreview({
 
         if (cancelled) return;
         xmlBookmarksRef.current = parseXmlBookmarks(docXmlData?.content || '');
+        xmlCommentAnchorsRef.current = parseXmlCommentAnchors(docXmlData?.content || '');
         setDocMeta(meta);
         setRevisions(serverRevisions);
 
@@ -647,23 +683,33 @@ export default function DocumentPreview({
     setError(null);
     setSaveNotice(null);
 
+    const targets =
+      Array.isArray(rev.pairedRevisions) && rev.pairedRevisions.length > 0
+        ? rev.pairedRevisions
+        : [rev];
+
     try {
-      const updatedRevs = await updateRevisionStatus(
-        documentId,
-        rev.revisionId,
-        decision,
-        reviewerName
-      );
-      setRevisions(updatedRevs);
+      let updatedRevs = null;
+      for (const target of targets) {
+        updatedRevs = await updateRevisionStatus(
+          documentId,
+          target.revisionId,
+          decision,
+          reviewerName
+        );
+      }
+      if (updatedRevs) setRevisions(updatedRevs);
 
       const prevMode = instance.documentMode || 'viewing';
       if (prevMode === 'viewing') {
         instance.setDocumentMode('suggesting');
       }
-      if (decision === 'accepted') {
-        await instance.ui?.trackChanges?.acceptAsync?.(rev.trackedChangeId);
-      } else {
-        await instance.ui?.trackChanges?.rejectAsync?.(rev.trackedChangeId);
+      for (const target of targets) {
+        if (decision === 'accepted') {
+          await instance.ui?.trackChanges?.acceptAsync?.(target.trackedChangeId);
+        } else {
+          await instance.ui?.trackChanges?.rejectAsync?.(target.trackedChangeId);
+        }
       }
       if (prevMode === 'viewing') {
         instance.setDocumentMode('viewing');
@@ -1215,179 +1261,21 @@ export default function DocumentPreview({
                 </div>
               </form>
 
-              <div className="preview-comments-list">
-                {ready && sectionGroups.length === 0 ? (
-                  <div style={{ padding: 16, fontSize: 13, color: 'var(--text-muted)' }}>
-                    No sections or comments found in this document yet.
-                  </div>
-                ) : (
-                  sectionGroups.map((group) => {
-                    const isCollapsed = Boolean(collapsedSections[group.sectionKey]);
-                    return (
-                      <section
-                        key={group.sectionKey}
-                        className="section-group"
-                        data-section-title={group.title}
-                      >
-                        <button
-                          type="button"
-                          className="section-header-btn"
-                          onClick={() => toggleSection(group.sectionKey)}
-                          aria-expanded={!isCollapsed}
-                        >
-                          <span className="section-header-left">
-                            {isCollapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
-                            <span className="section-header-title">{group.title}</span>
-                          </span>
-                          <span className="badge badge-neutral">{group.threads.length}</span>
-                        </button>
-
-                        {!isCollapsed && (
-                          <div className="section-threads-stack">
-                            {group.threads.length === 0 ? (
-                              <div className="section-empty-note">
-                                No comments in this section yet.
-                              </div>
-                            ) : (
-                              group.threads.map((thread) => {
-                                const isResolved = thread.status === 'resolved';
-                                const isActive = activeCommentId === thread.commentId;
-                                const draft = replyDrafts[thread.commentId] || '';
-                                const isBusy = busyThreadId === thread.commentId;
-
-                                return (
-                                  <div
-                                    key={thread.commentId}
-                                    className={`preview-thread-card ${isActive ? 'active' : ''} ${
-                                      isResolved ? 'resolved' : ''
-                                    }`}
-                                    onClick={() => handleSelectThread(thread.commentId)}
-                                    data-thread-id={thread.commentId}
-                                  >
-                                    <div className="preview-thread-header">
-                                      <div>
-                                        <strong className="preview-thread-author">
-                                          {thread.creatorName || 'Reviewer'}
-                                        </strong>
-                                        {thread.createdTime && (
-                                          <span className="preview-thread-time">
-                                            {formatCommentTime(thread.createdTime)}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div
-                                        className="preview-thread-actions"
-                                        onClick={(e) => e.stopPropagation()}
-                                      >
-                                        {thread.replies.length > 0 && (
-                                          <span
-                                            className="badge badge-neutral"
-                                            style={{ fontSize: 10.5 }}
-                                            title={`${thread.replies.length} replies`}
-                                          >
-                                            {thread.replies.length}{' '}
-                                            {thread.replies.length === 1 ? 'reply' : 'replies'}
-                                          </span>
-                                        )}
-                                        {isResolved && (
-                                          <span className="badge badge-edited" style={{ fontSize: 11 }}>
-                                            Resolved
-                                          </span>
-                                        )}
-                                        <button
-                                          type="button"
-                                          className="btn btn-secondary btn-sm"
-                                          onClick={() => handleResolveToggle(thread)}
-                                          disabled={isBusy}
-                                          data-preview-action={isResolved ? 'reopen' : 'resolve'}
-                                          title={isResolved ? 'Reopen thread' : 'Resolve thread'}
-                                        >
-                                          {isResolved ? (
-                                            <RotateCcw size={13} />
-                                          ) : (
-                                            <CheckCircle2 size={13} />
-                                          )}
-                                          {isResolved ? 'Reopen' : 'Resolve'}
-                                        </button>
-                                      </div>
-                                    </div>
-
-                                    {thread.anchoredText && (
-                                      <div className="preview-comment-quote">
-                                        &ldquo;{thread.anchoredText}&rdquo;
-                                      </div>
-                                    )}
-
-                                    <div className="preview-comment-body">
-                                      {thread.text || '(empty comment)'}
-                                    </div>
-
-                                    {thread.replies.length > 0 && (
-                                      <div className="preview-replies-list">
-                                        {thread.replies.map((rep) => (
-                                          <div key={rep.commentId} className="preview-reply-item">
-                                            <div className="preview-reply-meta">
-                                              <CornerDownRight size={12} />
-                                              <strong>{rep.creatorName || 'Reviewer'}</strong>
-                                              {rep.createdTime && (
-                                                <span>{formatCommentTime(rep.createdTime)}</span>
-                                              )}
-                                            </div>
-                                            <div className="preview-reply-text">{rep.text}</div>
-                                          </div>
-                                        ))}
-                                      </div>
-                                    )}
-
-                                    {!isResolved && (
-                                      <form
-                                        className="preview-reply-form"
-                                        onSubmit={(e) => handleReplySubmit(thread.commentId, e)}
-                                        onClick={(e) => e.stopPropagation()}
-                                      >
-                                        <textarea
-                                          className="preview-reply-input"
-                                          rows={2}
-                                          placeholder="Write a reply..."
-                                          value={draft}
-                                          disabled={isBusy}
-                                          onChange={(e) =>
-                                            setReplyDrafts((prev) => ({
-                                              ...prev,
-                                              [thread.commentId]: e.target.value,
-                                            }))
-                                          }
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Enter' && !e.shiftKey) {
-                                              e.preventDefault();
-                                              handleReplySubmit(thread.commentId, e);
-                                            }
-                                          }}
-                                        />
-                                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                                          <button
-                                            type="submit"
-                                            className="btn btn-primary btn-sm"
-                                            disabled={!draft.trim() || isBusy}
-                                            data-preview-action="reply-submit"
-                                          >
-                                            <Send size={13} />
-                                            {isBusy ? 'Replying...' : 'Reply'}
-                                          </button>
-                                        </div>
-                                      </form>
-                                    )}
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-                      </section>
-                    );
-                  })
-                )}
-              </div>
+              <SectionCommentsList
+                ready={ready}
+                sectionGroups={sectionGroups}
+                collapsedSections={collapsedSections}
+                onToggleSection={toggleSection}
+                activeCommentId={activeCommentId}
+                replyDrafts={replyDrafts}
+                busyThreadId={busyThreadId}
+                onSelectThread={handleSelectThread}
+                onResolveToggle={handleResolveToggle}
+                onReplySubmit={handleReplySubmit}
+                onReplyDraftChange={(threadId, value) =>
+                  setReplyDrafts((prev) => ({ ...prev, [threadId]: value }))
+                }
+              />
             </>
           )}
         </aside>
