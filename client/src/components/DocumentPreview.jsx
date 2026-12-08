@@ -28,11 +28,12 @@ import {
   fetchDocumentBlob,
   fetchDocumentMetadata,
   fetchRevisions,
+  fetchXmlFileContent,
   saveDocumentBlob,
   syncRevisions,
   updateRevisionStatus,
 } from '../utils/api.js';
-import { groupCommentsBySection } from '../utils/sectionComments.js';
+import { groupCommentsBySection, parseXmlBookmarks } from '../utils/sectionComments.js';
 import AutumnForestBackground from './AutumnForestBackground.jsx';
 
 function buildTrackedPayload(instance, commentsList = []) {
@@ -163,6 +164,7 @@ export default function DocumentPreview({
   const [exportingKind, setExportingKind] = useState(null);
   const [collapsedSections, setCollapsedSections] = useState({});
   const [docStructureTick, setDocStructureTick] = useState(0);
+  const [structureCatalog, setStructureCatalog] = useState({ bookmarks: [], blocks: [] });
   const [hasPreviewSelection, setHasPreviewSelection] = useState(false);
   const [newCommentText, setNewCommentText] = useState('');
   const [creatingComment, setCreatingComment] = useState(false);
@@ -174,11 +176,19 @@ export default function DocumentPreview({
   reviewerNameRef.current = reviewerName;
   const decisionInFlightRef = useRef(false);
   const selectionCaptureRef = useRef(null);
+  const xmlBookmarksRef = useRef([]);
 
   const threads = useMemo(() => buildCommentThreads(commentItems), [commentItems]);
   const sectionGroups = useMemo(
-    () => groupCommentsBySection(threads, superdocRef.current, editorHostRef.current),
-    [threads, docStructureTick]
+    () =>
+      groupCommentsBySection(
+        threads,
+        superdocRef.current,
+        editorHostRef.current,
+        structureCatalog,
+        xmlBookmarksRef.current
+      ),
+    [threads, docStructureTick, structureCatalog]
   );
   const pendingRevisions = useMemo(
     () => revisions.filter((r) => r.status === 'pending'),
@@ -188,6 +198,33 @@ export default function DocumentPreview({
     () => revisions.filter((r) => r.status !== 'pending'),
     [revisions]
   );
+
+  const refreshStructureCatalog = useCallback(async (instance) => {
+    const target = instance || superdocRef.current;
+    const doc = target?.activeEditor?.doc;
+    if (!doc) return;
+    try {
+      const [bmRes, blkRes] = await Promise.all([
+        doc.bookmarks?.list ? Promise.resolve(doc.bookmarks.list({ limit: 500 })).catch(() => null) : null,
+        doc.blocks?.list
+          ? Promise.resolve(doc.blocks.list({ includeText: true, limit: 1000 })).catch(() => null)
+          : null,
+      ]);
+      const bookmarks = Array.isArray(bmRes?.items)
+        ? bmRes.items
+        : Array.isArray(bmRes)
+          ? bmRes
+          : [];
+      const blocks = Array.isArray(blkRes?.blocks)
+        ? blkRes.blocks
+        : Array.isArray(blkRes?.items)
+          ? blkRes.items
+          : [];
+      setStructureCatalog({ bookmarks, blocks });
+    } catch {
+      // ignore if worker document API is unavailable
+    }
+  }, []);
 
   const refreshCommentList = useCallback((instance) => {
     const target = instance || superdocRef.current;
@@ -223,13 +260,15 @@ export default function DocumentPreview({
       if (editorEl) editorEl.innerHTML = '';
 
       try {
-        const [meta, blob, serverRevisions] = await Promise.all([
+        const [meta, blob, serverRevisions, docXmlData] = await Promise.all([
           fetchDocumentMetadata(documentId),
           fetchDocumentBlob(documentId),
           fetchRevisions(documentId).catch(() => []),
+          fetchXmlFileContent(documentId, 'word/document.xml').catch(() => null),
         ]);
 
         if (cancelled) return;
+        xmlBookmarksRef.current = parseXmlBookmarks(docXmlData?.content || '');
         setDocMeta(meta);
         setRevisions(serverRevisions);
 
@@ -300,6 +339,7 @@ export default function DocumentPreview({
               });
             }
             refreshCommentList(instance);
+            refreshStructureCatalog(instance);
             setDocStructureTick((t) => t + 1);
 
             if (instance.ui?.selection?.observe) {
@@ -341,6 +381,14 @@ export default function DocumentPreview({
             if (!cancelled) {
               setHasUnsavedChanges(true);
               refreshCommentList(instance);
+              refreshStructureCatalog(instance);
+              setDocStructureTick((t) => t + 1);
+            }
+          },
+          onEditorUpdate: () => {
+            if (!cancelled) {
+              refreshStructureCatalog(instance);
+              setDocStructureTick((t) => t + 1);
             }
           },
           onContentError: ({ error: contentErr }) => {
@@ -759,6 +807,7 @@ export default function DocumentPreview({
       setHasPreviewSelection(false);
       setHasUnsavedChanges(true);
       refreshCommentList(instance);
+      refreshStructureCatalog(instance);
       setDocStructureTick((t) => t + 1);
       setSaveNotice('Comment added. Click Save Review to persist to server.');
     } catch (err) {
