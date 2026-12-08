@@ -6,6 +6,7 @@ import {
   CornerDownRight,
   RotateCcw,
   Send,
+  Trash2,
 } from 'lucide-react';
 import { formatCommentTime } from '../utils/sectionComments.js';
 
@@ -22,6 +23,7 @@ export default function SectionCommentsList({
   busyThreadId,
   onSelectThread,
   onResolveToggle,
+  onDeleteThread,
   onReplySubmit,
   onReplyDraftChange,
 }) {
@@ -118,6 +120,18 @@ export default function SectionCommentsList({
                                 )}
                                 {isResolved ? 'Reopen' : 'Resolve'}
                               </button>
+                              {onDeleteThread && (
+                                <button
+                                  type="button"
+                                  className="btn btn-danger-outline btn-sm"
+                                  onClick={() => onDeleteThread(thread)}
+                                  disabled={isBusy}
+                                  data-preview-action="delete"
+                                  title="Delete comment"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
                             </div>
                           </div>
 

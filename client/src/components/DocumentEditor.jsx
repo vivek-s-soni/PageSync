@@ -542,6 +542,31 @@ export default function DocumentEditor({
     }
   };
 
+  const handleDeleteThread = async (thread) => {
+    const instance = superdocRef.current;
+    const threadId = thread.commentId;
+    if (!instance?.ui?.comments || !threadId || busyThreadId) return;
+
+    setBusyThreadId(threadId);
+    setError(null);
+    try {
+      const receipt = await Promise.resolve(
+        instance.ui.comments.delete?.(threadId) ?? instance.ui.comments.remove?.(threadId)
+      );
+      if (receipt && (receipt.success === false || receipt.ok === false)) {
+        throw new Error(receipt.failure?.message || receipt.reason || 'Failed to delete comment.');
+      }
+
+      if (activeCommentId === threadId) setActiveCommentId(null);
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+    } catch (err) {
+      notify?.('error', err.message || 'Unable to delete comment.');
+    } finally {
+      setBusyThreadId(null);
+    }
+  };
+
   const handleAddComment = async () => {
     const instance = superdocRef.current;
     if (!instance || !editorReady) return;
@@ -764,6 +789,7 @@ export default function DocumentEditor({
               busyThreadId={busyThreadId}
               onSelectThread={handleSelectThread}
               onResolveToggle={handleResolveToggle}
+              onDeleteThread={handleDeleteThread}
               onReplySubmit={handleReplySubmit}
               onReplyDraftChange={(threadId, value) =>
                 setReplyDrafts((prev) => ({ ...prev, [threadId]: value }))

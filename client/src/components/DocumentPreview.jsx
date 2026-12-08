@@ -593,6 +593,32 @@ export default function DocumentPreview({
     }
   };
 
+  const handleDeleteThread = async (thread) => {
+    const instance = superdocRef.current;
+    const threadId = thread.commentId;
+    if (!instance?.ui?.comments || !threadId || busyThreadId) return;
+
+    setBusyThreadId(threadId);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      const receipt = await Promise.resolve(
+        instance.ui.comments.delete?.(threadId) ?? instance.ui.comments.remove?.(threadId)
+      );
+      if (receipt && (receipt.success === false || receipt.ok === false)) {
+        throw new Error(receipt.failure?.message || receipt.reason || 'Failed to delete comment.');
+      }
+
+      if (activeCommentId === threadId) setActiveCommentId(null);
+      setHasUnsavedChanges(true);
+      refreshCommentList(instance);
+    } catch (err) {
+      setError(err.message || 'Unable to delete comment.');
+    } finally {
+      setBusyThreadId(null);
+    }
+  };
+
   const handleSave = useCallback(async () => {
     const instance = superdocRef.current;
     if (!instance || !ready || saving) return;
@@ -806,6 +832,60 @@ export default function DocumentPreview({
       [sectionKey]: !prev[sectionKey],
     }));
   };
+
+  const handleOpenCommentComposer = async () => {
+    const instance = superdocRef.current;
+    if (!instance || !ready) return;
+    const prevMode = instance.documentMode || 'viewing';
+    try {
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('suggesting');
+      }
+      const res = await instance.ui?.comments?.openComposer?.();
+      if (res && !res.ok) {
+        if (prevMode === 'viewing') {
+          instance.setDocumentMode('viewing');
+          instance.setViewingOptions({
+            comments: viewingMode !== 'final',
+            trackedChanges: viewingMode,
+          });
+        }
+        setError(
+          res.reason === 'range-selection-required'
+            ? 'Select text in the document first, then click "Add Comment".'
+            : `Unable to open comment composer (${res.reason}).`
+        );
+      }
+    } catch (err) {
+      if (prevMode === 'viewing') {
+        instance.setDocumentMode('viewing');
+        instance.setViewingOptions({
+          comments: viewingMode !== 'final',
+          trackedChanges: viewingMode,
+        });
+      }
+      setError(err.message || 'Failed to open comment composer.');
+    }
+  };
+
+  // Open SuperDoc's floating comment composer automatically when text is selected in Preview
+  useEffect(() => {
+    const editorEl = editorHostRef.current;
+    if (!editorEl || !ready) return;
+
+    const onMouseUp = () => {
+      setTimeout(() => {
+        const instance = superdocRef.current;
+        if (!instance?.ui?.selection || !instance?.ui?.comments?.openComposer) return;
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+        handleOpenCommentComposer();
+      }, 80);
+    };
+
+    editorEl.addEventListener('mouseup', onMouseUp);
+    return () => editorEl.removeEventListener('mouseup', onMouseUp);
+  }, [ready]);
 
   const handleCreatePreviewComment = async (e) => {
     e?.preventDefault?.();
@@ -1271,6 +1351,7 @@ export default function DocumentPreview({
                 busyThreadId={busyThreadId}
                 onSelectThread={handleSelectThread}
                 onResolveToggle={handleResolveToggle}
+                onDeleteThread={handleDeleteThread}
                 onReplySubmit={handleReplySubmit}
                 onReplyDraftChange={(threadId, value) =>
                   setReplyDrafts((prev) => ({ ...prev, [threadId]: value }))
